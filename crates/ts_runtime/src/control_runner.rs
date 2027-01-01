@@ -325,7 +325,7 @@ impl ControlRunner {
         }
 
         let store = self.params.env.kv_store();
-        if let Some(id) = derp_latency::preferred_region(store, KV_OWNER) {
+        if let Some(id) = derp_latency::preferred_region(&self.params.env, KV_OWNER) {
             mrb = mrb.preferred_derp(id);
         }
 
@@ -460,12 +460,22 @@ impl Message<RegisterResult> for ControlRunner {
                 conn,
             ));
         }
+        let projection = policy.clone();
+        let mut initial = true;
         let stream = map_stream_with(reader, move |frame, first| {
             if let Some(policy) = &policy {
                 policy.observe_map(frame, first);
             }
         })
-        .map(Arc::new);
+        .map(move |mut update| {
+            if let Some(policy) = &projection
+                && (initial || update.derp.is_some())
+            {
+                policy.derp_map(&mut update.derp, initial);
+            }
+            initial = false;
+            Arc::new(update)
+        });
 
         ctx.actor_ref().attach_stream(stream.boxed(), (), ());
     }

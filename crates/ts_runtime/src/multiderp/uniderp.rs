@@ -101,7 +101,9 @@ impl kameo::Actor for Uniderp {
     async fn on_start(args: Self::Args, slf: ActorRef<Self>) -> Result<Self, Self::Error> {
         args.env.subscribe_store::<kv::DerpLatency>(&slf, KV_OWNER);
 
-        let (home_derp_tx, home_derp_rx) = watch::channel(false);
+        let (home_derp_tx, home_derp_rx) = watch::channel(
+            derp_latency::preferred_region(&args.env, KV_OWNER) == Some(args.region_id),
+        );
 
         let (transport_id, from_dataplane, to_dataplane) = args
             .env
@@ -171,7 +173,7 @@ impl Message<ts_kv_store_kameo::Message<kv::Notification>> for Uniderp {
         match msg {
             StreamMessage::Next(notifications) => {
                 if kv::has_derp_latency(&notifications) {
-                    let preferred = derp_latency::preferred_region(self.env.kv_store(), KV_OWNER);
+                    let preferred = derp_latency::preferred_region(&self.env, KV_OWNER);
                     self.home_derp_tx.send_if_modified(|x| {
                         let new_val = preferred == Some(self.runner_state.region_id);
                         let changed = new_val != *x;

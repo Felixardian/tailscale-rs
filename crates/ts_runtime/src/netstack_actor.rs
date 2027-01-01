@@ -46,13 +46,21 @@ impl kameo::Actor for NetstackActor {
         let policy = env.policy.clone();
         let output = crate::policy::OverlayOutput(id, netstack_up.downgrade());
 
+        if let Some(policy) = &policy {
+            policy.overlay_ready(output.clone());
+        }
+
         Task::spawn_link(&slf, async move {
             netstack.run_tokio().await;
         })
         .await;
 
+        let observer = policy.clone();
         Task::spawn_link(&slf, async move {
             while let Some(buf) = netstack_down_rx.recv_async().await {
+                if let Some(policy) = &observer {
+                    policy.stack_output(buf.as_ref());
+                }
                 if netstack_up.send((id, vec![buf.to_vec().into()])).is_err() {
                     break;
                 }

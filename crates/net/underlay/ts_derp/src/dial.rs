@@ -71,42 +71,101 @@ pub async fn dial_region_tls_with_underlay<'c, I: IntoIterator<Item = &'c Server
     )>,
     Error,
 > {
-    let Some((conn, server)) = dial_region_tcp_with_underlay(network, servers).await? else {
-        return Ok(None);
-    };
-    let remote_addr = conn.peer_addr()?;
-
-    let tls_conn = match &server.tls_validation_config {
-        TlsValidationConfig::CommonName { common_name } => {
-            ts_tls_util::connect(
-                ServerName::try_from(common_name.clone()).map_err(|e| {
-                    tracing::error!(error = %e, "derp common name");
-                    Error::InvalidParam
-                })?,
-                conn,
+    for server in servers {
+        if server.stun_only
+            || matches!(
+                server.tls_validation_config,
+                TlsValidationConfig::SelfSigned { .. }
             )
-            .await?
+        {
+            continue;
         }
-        #[cfg(feature = "insecure-for-tests")]
-        TlsValidationConfig::InsecureForTests => {
-            tracing::warn!(%server.hostname, "using insecure TLS for tests");
+        if let Some(target) = host_target(server) {
+            match network.connect_derp(target).await {
+                Ok(Some(stream)) => {
+                    let addr = stream.peer_addr()?;
+                    return Ok(Some((
+                        Box::new(stream) as Box<dyn slice_underlay::ControlStream>,
+                        server,
+                        addr,
+                    )));
+                }
+                Ok(None) => {}
+                Err(e) if e.kind() == io::ErrorKind::PermissionDenied => {
+                    return Err(Error::Protect);
+                }
+                Err(_) => continue,
+            }
+        }
+        let Some((conn, server)) = dial_region_tcp_with_underlay(network, [server]).await? else {
+            continue;
+        };
+        let remote_addr = conn.peer_addr()?;
 
-            ts_tls_util::connect_insecure(
-                ServerName::try_from(server.hostname.clone()).map_err(|e| {
-                    tracing::error!(error = %e, "derp hostname");
-                    Error::InvalidParam
-                })?,
-                conn,
-            )
-            .await?
-        }
-        TlsValidationConfig::SelfSigned { .. } => {
-            // These should be filtered out in `dial_region_tcp`, so we want this to panic.
-            unimplemented!("self-signed derp server certs are currently unsupported");
-        }
+        let tls_conn = match &server.tls_validation_config {
+            TlsValidationConfig::CommonName { common_name } => {
+                ts_tls_util::connect(
+                    ServerName::try_from(common_name.clone()).map_err(|e| {
+                        tracing::error!(error = %e, "derp common name");
+                        Error::InvalidParam
+                    })?,
+                    conn,
+                )
+                .await?
+            }
+            #[cfg(feature = "insecure-for-tests")]
+            TlsValidationConfig::InsecureForTests => {
+                tracing::warn!(%server.hostname, "using insecure TLS for tests");
+
+                ts_tls_util::connect_insecure(
+                    ServerName::try_from(server.hostname.clone()).map_err(|e| {
+                        tracing::error!(error = %e, "derp hostname");
+                        Error::InvalidParam
+                    })?,
+                    conn,
+                )
+                .await?
+            }
+            TlsValidationConfig::Host(_) => return Err(Error::Protect),
+            TlsValidationConfig::SelfSigned { .. } => {
+                // These should be filtered out in `dial_region_tcp`, so we want this to panic.
+                unimplemented!("self-signed derp server certs are currently unsupported");
+            }
+        };
+
+        return Ok(Some((
+            Box::new(tls_conn) as Box<dyn slice_underlay::ControlStream>,
+            server,
+            remote_addr,
+        )));
+    }
+    Ok(None)
+}
+
+fn host_target(server: &ServerConnInfo) -> Option<slice_underlay::DerpTarget<'_>> {
+    let (profile, name) = match &server.tls_validation_config {
+        TlsValidationConfig::CommonName { common_name } => (None, common_name.as_str()),
+        TlsValidationConfig::Host(index) => (Some(*index), server.hostname.as_str()),
+        _ => return None,
     };
-
-    Ok(Some((tls_conn, server, remote_addr)))
+    let mut fixed = Vec::new();
+    if let IpUsage::FixedAddr(ip) = server.ipv4 {
+        fixed.push(ip.into());
+    }
+    if let IpUsage::FixedAddr(ip) = server.ipv6 {
+        fixed.push(ip.into());
+    }
+    Some(slice_underlay::DerpTarget {
+        host: &server.hostname,
+        name,
+        port: server.https_port,
+        profile,
+        fixed,
+        dns: [
+            matches!(server.ipv4, IpUsage::UseDns),
+            matches!(server.ipv6, IpUsage::UseDns),
+        ],
+    })
 }
 
 /// Attempt to establish a TCP connection to one of the listed servers.

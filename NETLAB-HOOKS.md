@@ -73,3 +73,13 @@ Keep opaque extra records and resolver bootstrap addresses through the existing
 DNS callback. A bootstrap key identifies the normalized route (or defaults)
 and the resolver's position after null entries are removed. The embedding
 application owns record interpretation, upstream selection and transports.
+
+## Per-device transport callbacks
+
+The host may receive a weak overlay sender before inbound traffic, observe
+built-in stack traffic for demultiplexing, project full DERP replacements,
+and supply a preferred region. Optional resolver methods handle DERP TLS,
+probe DNS and peer-only UDP. A host TLS profile requires its provider.
+A tunnel association has no local port to advertise or map. Generation
+changes invalidate host transports too. Configuration, region selection,
+TLS profiles, socket routing, TUN and congestion policy live in the host.

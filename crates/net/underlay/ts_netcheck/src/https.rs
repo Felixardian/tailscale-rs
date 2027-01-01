@@ -188,8 +188,8 @@ pub async fn measure_http_request(
     http_client: impl ts_http_util::Client<EmptyBody>,
     fail_on_status: bool,
 ) -> Result<Duration, Error> {
-    let url: Url = format!("https://{}/derp/latency-check", server.hostname)
-        .parse()
+    let url: Url = server
+        .https_url("/derp/latency-check")
         .map_err(|_| Error::InvalidParam)?;
 
     let start = Instant::now();

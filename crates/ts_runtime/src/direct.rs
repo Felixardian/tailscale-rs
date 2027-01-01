@@ -35,7 +35,7 @@ use kameo::{
     actor::ActorRef,
     message::{Context, Message, StreamMessage},
 };
-use slice_underlay::{GuardedUdp as UdpSocket, NetworkState};
+use slice_underlay::{NetworkState, PeerUdp as UdpSocket};
 use tokio_stream::wrappers::UnboundedReceiverStream;
 use ts_bart::RoutingTable;
 use ts_control::{Endpoint, EndpointType};
@@ -178,22 +178,27 @@ fn udp_rx(sock: impl Borrow<UdpSocket>) -> impl Stream<Item = UdpRx> {
 
         // Batch receive: wait until any packets are available from the socket, then try
         // to read as many as possible until we exhaust the underlying buffer and see a wouldblock.
-        {
-            let sock = sock.borrow();
-            sock.readable().await?;
-
-            loop {
-                let (n, who) = match sock.try_recv_from(&mut buf) {
-                    Ok((n, who)) => (n, who),
-                    Err(e) if e.kind() == ErrorKind::WouldBlock => {
-                        break;
-                    }
-                    Err(e) => return Err(e),
+        match sock.borrow() {
+            UdpSocket::Tunnel(io, network, generation) => {
+                let (packet, who) = tokio::select! {
+                    biased;
+                    _ = network.invalidated(*generation) => return Err(ErrorKind::NetworkDown.into()),
+                    result = io.recv() => result?,
                 };
-
-                v.push((who, PacketMut::from(&buf[..n])));
+                v.push((who, PacketMut::from(packet.as_slice())));
             }
-        };
+            UdpSocket::Direct(sock) => {
+                sock.readable().await?;
+                loop {
+                    let (n, who) = match sock.try_recv_from(&mut buf) {
+                        Ok((n, who)) => (n, who),
+                        Err(e) if e.kind() == ErrorKind::WouldBlock => break,
+                        Err(e) => return Err(e),
+                    };
+                    v.push((who, PacketMut::from(&buf[..n])));
+                }
+            }
+        }
 
         tracing::trace!(n_pkts = v.len(), "udp rx batch");
 
@@ -220,7 +225,7 @@ impl Message<SendDisco> for DirectActor {
         };
 
         if let Err(e) = sock.send_to(&buf, ep).await {
-            tracing::warn!(?ep, error = %e, ?sock, "sending disco msg");
+            tracing::warn!(?ep, error = %e, "sending disco msg");
         } else {
             tracing::trace!(?ep, "sent disco msg");
         }
@@ -278,7 +283,8 @@ impl Message<Arc<netmon::State>> for DirectActor {
                 continue;
             };
             let port = match socket.local_addr() {
-                Ok(addr) => addr.port(),
+                Ok(Some(addr)) => addr.port(),
+                Ok(None) => continue,
                 Err(e) => {
                     tracing::error!(error = %e, "reading bound UDP address");
                     continue;
@@ -439,11 +445,11 @@ impl DirectActor {
         let v4 = self
             .env
             .network
-            .bind_udp((Ipv4Addr::UNSPECIFIED, port).into())?;
+            .bind_peer((Ipv4Addr::UNSPECIFIED, port).into())?;
         let v6 = match self
             .env
             .network
-            .bind_udp((Ipv6Addr::UNSPECIFIED, port).into())
+            .bind_peer((Ipv6Addr::UNSPECIFIED, port).into())
         {
             Ok(s) => Some(s),
             Err(e)
@@ -464,7 +470,8 @@ impl DirectActor {
             return Err(ErrorKind::NetworkDown.into());
         }
         if let Some(policy) = &self.env.policy
-            && let Some(rx) = policy.map_port(self.env.network.clone(), v4.local_addr()?.port())
+            && let Some(addr) = v4.local_addr()?
+            && let Some(rx) = policy.map_port(self.env.network.clone(), addr.port())
         {
             let network = self.env.network.clone();
             slf.attach_stream(

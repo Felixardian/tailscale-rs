@@ -43,7 +43,7 @@ pub async fn connect_with_underlay<'c>(
     network: &slice_underlay::Underlay,
     region: impl IntoIterator<Item = &'c ServerConnInfo>,
 ) -> Result<Option<DefaultIo>, Error> {
-    let Some((conn, _, addr)) = crate::dial::dial_region_tls_with_underlay(network, region)
+    let Some((conn, server, addr)) = crate::dial::dial_region_tls_with_underlay(network, region)
         .await
         .map_err(|e| {
             if e == crate::dial::Error::Protect {
@@ -56,7 +56,14 @@ pub async fn connect_with_underlay<'c>(
         return Ok(None);
     };
 
-    let url = Url::parse(&format!("https://{addr}/derp"))?;
+    let url = if matches!(
+        server.tls_validation_config,
+        crate::TlsValidationConfig::Host(_)
+    ) {
+        server.https_url("/derp")?
+    } else {
+        Url::parse(&format!("https://{addr}/derp"))?
+    };
 
     let client = ts_http_util::http1::connect(conn).await?;
 

@@ -4,8 +4,8 @@ pub mod portmap;
 mod sockets;
 pub use portmap::{PortmapAction, PortmapEvent, PortmapState, Protocol};
 pub use sockets::{
-    ControlDial, ControlStream, GuardedTcp, GuardedUdp, ProtectHook, Resolver, SocketHandle,
-    SocketKind,
+    ControlDial, ControlStream, DerpDial, DerpTarget, GuardedTcp, GuardedUdp, PeerBinding, PeerIo,
+    PeerTunnel, PeerUdp, ProtectHook, Resolver, SocketHandle, SocketKind,
 };
 use std::{
     io,

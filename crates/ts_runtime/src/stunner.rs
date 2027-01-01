@@ -191,7 +191,7 @@ impl Stunner {
             let addr = self
                 .env
                 .network
-                .resolve(&host.0, host.1)
+                .resolve_derp(&host.0, host.1)
                 .await
                 .ok()
                 .and_then(|x| x.into_iter().next());

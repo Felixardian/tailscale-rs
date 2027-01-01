@@ -48,8 +48,60 @@ impl<T: AsyncRead + AsyncWrite + Unpin + Send> ControlStream for T {}
 pub type ControlDial<'a> =
     Pin<Box<dyn Future<Output = io::Result<Box<dyn ControlStream>>> + Send + 'a>>;
 
+/// Host TLS dial parameters. A profile is an opaque host-owned index.
+pub struct DerpTarget<'a> {
+    /// Server authority.
+    pub host: &'a str,
+    /// HTTPS port.
+    pub port: u16,
+    /// Certificate name from the map.
+    pub name: &'a str,
+    /// Host-owned TLS profile, if required.
+    pub profile: Option<usize>,
+    /// Addresses explicitly supplied by the map.
+    pub fixed: Vec<IpAddr>,
+    /// Whether DNS is permitted for IPv4 and IPv6 respectively.
+    pub dns: [bool; 2],
+}
+
+/// A host-validated TLS stream and the address selected by the dialer.
+pub type DerpDial<'a> =
+    Pin<Box<dyn Future<Output = io::Result<(Box<dyn ControlStream>, SocketAddr)>> + Send + 'a>>;
+
+/// Async datagram operation scoped to one peer binding.
+pub type PeerIo<'a, T> = Pin<Box<dyn Future<Output = io::Result<T>> + Send + 'a>>;
+
+/// Host-provided datagram association with no local port to advertise.
+pub trait PeerTunnel: Send + Sync {
+    /// Deliver a datagram, preserving its destination.
+    fn send<'a>(&'a self, data: &'a [u8], peer: SocketAddr) -> PeerIo<'a, ()>;
+    /// Return one datagram and its source.
+    fn recv(&self) -> PeerIo<'_, (Vec<u8>, SocketAddr)>;
+}
+
+/// Either a protected socket or a host association.
+pub enum PeerBinding {
+    /// A host-created, protected socket.
+    Socket(UdpSocket),
+    /// A datagram association.
+    Tunnel(Box<dyn PeerTunnel>),
+}
+
 /// Host DNS resolution on the underlying network.
 pub trait Resolver: Send + Sync {
+    /// Override peer UDP only. A failed override never falls back to a socket.
+    fn bind_peer(&self, _local: SocketAddr) -> Option<io::Result<PeerBinding>> {
+        None
+    }
+    /// Optional host-verified DERP transport, including latency measurements.
+    fn dial_derp<'a>(&'a self, _target: DerpTarget<'a>) -> Option<DerpDial<'a>> {
+        None
+    }
+    /// Resolve DERP probe names independently of the control plane.
+    fn resolve_derp<'a>(&'a self, host: &'a str, epoch: u64) -> PeerIo<'a, Vec<IpAddr>> {
+        self.resolve(host, epoch)
+    }
+
     /// Override only control-plane TCP, including key discovery and planned dials.
     fn dial_control<'a>(&'a self, _host: &'a str, _port: u16) -> Option<ControlDial<'a>> {
         None
@@ -150,6 +202,53 @@ impl Underlay {
     /// Resolve through the host resolver for this generation.
     pub async fn resolve(&self, host: &str, port: u16) -> io::Result<Vec<SocketAddr>> {
         self.addresses(host, port, self.lease()?).await
+    }
+
+    /// Resolve DERP probe addresses on the current generation.
+    pub async fn resolve_derp(&self, host: &str, port: u16) -> io::Result<Vec<SocketAddr>> {
+        let epoch = self.lease()?;
+        let ips = tokio::select! {
+            biased;
+            _ = self.invalidated(epoch) => return Err(stale()),
+            result = self.0.resolver.resolve_derp(host, epoch) => result?,
+        };
+        self.admit(epoch, || {
+            ips.into_iter()
+                .map(|ip| SocketAddr::new(ip, port))
+                .collect()
+        })
+    }
+
+    /// Use a host TLS connection if provided. Never retry a failed hook locally.
+    pub async fn connect_derp(&self, target: DerpTarget<'_>) -> io::Result<Option<GuardedTcp>> {
+        let epoch = self.lease()?;
+        let required = target.profile.is_some();
+        let Some(dial) = self.0.resolver.dial_derp(target) else {
+            return if required { Err(denied()) } else { Ok(None) };
+        };
+        let (stream, addr) = tokio::select! {
+            biased;
+            _ = self.invalidated(epoch) => return Err(stale()),
+            result = dial => result?,
+        };
+        self.guard(stream, Some(addr), epoch).map(Some)
+    }
+
+    /// Select a peer-only binding. Other UDP uses always retain bind_udp.
+    pub fn bind_peer(&self, local: SocketAddr) -> io::Result<PeerUdp> {
+        let epoch = self.lease()?;
+        let binding = match self.0.resolver.bind_peer(local) {
+            None => return self.bind_udp(local).map(PeerUdp::Direct),
+            Some(result) => result?,
+        };
+        self.admit(epoch, || match binding {
+            PeerBinding::Socket(socket) => PeerUdp::Direct(GuardedUdp {
+                socket,
+                network: self.clone(),
+                epoch,
+            }),
+            PeerBinding::Tunnel(io) => PeerUdp::Tunnel(io, self.clone(), epoch),
+        })
     }
 
     /// Route all control traffic through the optional instance transport.
@@ -381,6 +480,42 @@ impl GuardedUdp {
     }
 }
 
+/// Peer datagrams follow the same generation as the built-in sockets.
+pub enum PeerUdp {
+    /// An ordinary socket.
+    Direct(GuardedUdp),
+    /// An association owned by the host.
+    Tunnel(Box<dyn PeerTunnel>, Underlay, u64),
+}
+
+impl PeerUdp {
+    /// Current binding generation.
+    pub fn epoch(&self) -> u64 {
+        match self {
+            Self::Direct(s) => s.epoch(),
+            Self::Tunnel(_, _, e) => *e,
+        }
+    }
+    /// Only a physical socket has a local port.
+    pub fn local_addr(&self) -> io::Result<Option<SocketAddr>> {
+        match self {
+            Self::Direct(s) => s.local_addr().map(Some),
+            Self::Tunnel(..) => Ok(None),
+        }
+    }
+    /// Send in this generation only.
+    pub async fn send_to(&self, data: &[u8], addr: SocketAddr) -> io::Result<usize> {
+        match self {
+            Self::Direct(s) => s.send_to(data, addr).await,
+            Self::Tunnel(io, network, epoch) => tokio::select! {
+                biased;
+                _ = network.invalidated(*epoch) => Err(stale()),
+                result = io.send(data, addr) => result.and_then(|()| network.admit(*epoch, || data.len())),
+            },
+        }
+    }
+}
+
 #[cfg(test)]
 mod control_tests {
     use super::*;
@@ -388,7 +523,47 @@ mod control_tests {
     use std::sync::Arc;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     struct Host;
+
+    struct Association;
+    impl PeerTunnel for Association {
+        fn send<'a>(&'a self, _: &'a [u8], _: SocketAddr) -> PeerIo<'a, ()> {
+            Box::pin(async { Ok(()) })
+        }
+        fn recv(&self) -> PeerIo<'_, (Vec<u8>, SocketAddr)> {
+            Box::pin(std::future::pending())
+        }
+    }
+
+    #[tokio::test]
+    async fn peer_only_binding_and_required_tls_are_fail_closed() {
+        let net = Underlay::new(Arc::new(Platform), Arc::new(Host));
+        net.publish(1, NetworkEvent::Up).unwrap();
+        let addr = SocketAddr::from(([127, 0, 0, 1], 443));
+        let sock = net.bind_peer(addr).unwrap();
+        assert!(sock.local_addr().unwrap().is_none());
+        assert_eq!(sock.send_to(b"one", addr).await.unwrap(), 3);
+        let target = DerpTarget {
+            host: "example.invalid",
+            port: 443,
+            name: "example.invalid",
+            profile: Some(1),
+            dns: [true, true],
+            fixed: vec![],
+        };
+        assert_eq!(
+            net.connect_derp(target).await.unwrap_err().kind(),
+            io::ErrorKind::PermissionDenied
+        );
+        net.publish(2, NetworkEvent::DefaultChanged).unwrap();
+        assert_eq!(
+            sock.send_to(b"two", addr).await.unwrap_err().kind(),
+            io::ErrorKind::NetworkDown
+        );
+    }
     impl Resolver for Host {
+        fn bind_peer(&self, _: SocketAddr) -> Option<io::Result<PeerBinding>> {
+            Some(Ok(PeerBinding::Tunnel(Box::new(Association))))
+        }
         fn resolve<'a>(
             &'a self,
             _: &'a str,

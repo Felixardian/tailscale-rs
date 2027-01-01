@@ -96,6 +96,16 @@ pub struct ServerConnInfo {
 }
 
 impl ServerConnInfo {
+    /// Construct an HTTP authority from the server name and configured port.
+    pub fn https_url(&self, path: &str) -> Result<url::Url, url::ParseError> {
+        let name = &self.hostname;
+        if name.parse::<core::net::Ipv6Addr>().is_ok() {
+            url::Url::parse(&format!("https://[{name}]:{}{path}", self.https_port))
+        } else {
+            url::Url::parse(&format!("https://{name}:{}{path}", self.https_port))
+        }
+    }
+
     /// Convenience helper to create a [`ServerConnInfo`] from an HTTPS URL.
     ///
     /// The only canonical way to obtain a [`ServerConnInfo`] is by downloading the DERP
@@ -184,6 +194,9 @@ pub enum IpUsage<T> {
 /// Configuration for TLS certificate validation.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
 pub enum TlsValidationConfig {
+    /// Opaque index into the embedding application's TLS profiles.
+    /// Can only be supplied locally and requires a host TLS dialer.
+    Host(usize),
     /// The certificate is self-signed and has this SHA256 signature.
     SelfSigned {
         /// The signature of the self-signed cert.

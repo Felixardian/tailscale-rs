@@ -42,6 +42,16 @@ impl OverlayOutput {
 
 /// Implementations must not block on I/O or call back into the runtime.
 pub trait NodePolicy: Debug + Send + Sync {
+    /// Attach a weak outbound handle before the first inbound packet.
+    fn overlay_ready(&self, _output: OverlayOutput) {}
+    /// Observe a packet emitted by the built-in stack for flow demultiplexing.
+    fn stack_output(&self, _packet: &[u8]) {}
+    /// Optionally project the first map and each subsequent DERP replacement.
+    fn derp_map(&self, _map: &mut Option<ts_control::DerpMap>, _first: bool) {}
+    /// Optional instance preference, independent of latency observations.
+    fn home_derp(&self) -> Option<ts_derp::RegionId> {
+        None
+    }
     /// Fill per-device host metadata on each outgoing map request.
     fn host_info<'a>(&'a self, _info: &mut ts_control::HostInfo<'a>) {}
     /// Borrow one incoming control frame, without retaining its transport buffer.
