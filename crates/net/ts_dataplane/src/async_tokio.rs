@@ -383,10 +383,10 @@ async fn write_to_underlay(slf: &CoreState, packets: underlay_router::outbound::
     for ((tid, endpoint), packets) in packets {
         tracing::trace!(underlay_id = ?tid, ?endpoint, n_packets = packets.len(), "underlay data packets");
 
-        if let Some(queue) = slf.underlay_transports.get(&tid) {
-            if queue.send((endpoint, packets)).is_err() {
-                tracing::warn!("underlay packets dropped: transport closed");
-            }
+        if let Some(queue) = slf.underlay_transports.get(&tid)
+            && queue.send((endpoint, packets)).is_err()
+        {
+            tracing::warn!("underlay packets dropped: transport closed");
         }
     }
 }

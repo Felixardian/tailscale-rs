@@ -101,3 +101,68 @@ pub async fn start_stream(
     tracing::info!("netmap stream started");
     Ok(map_stream(reader))
 }
+
+#[cfg(test)]
+mod dns_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn registered_dns_request_uses_node_and_requires_success() {
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            let (client, server) = tokio::io::duplex(64 * 1024);
+            let key = ts_keys::NodeState::generate().node_keys.public;
+            let task = tokio::spawn(async move {
+                let mut h2 = h2::server::handshake(server).await.unwrap();
+                let mut handlers = tokio::task::JoinSet::new();
+                for status in [200, 403] {
+                    let (mut req, mut reply) = h2.accept().await.unwrap().unwrap();
+                    handlers.spawn(async move {
+                assert_eq!(req.method(), "POST");
+                assert_eq!(req.uri().path(), "/machine/set-dns");
+                assert_eq!(req.headers()["ts-lb"], key.to_string());
+                let mut data = Vec::new();
+                while let Some(b) = req.body_mut().data().await {
+                    data.extend_from_slice(&b.unwrap());
+                }
+                let body: serde_json::Value = serde_json::from_slice(&data).unwrap();
+                assert_eq!(
+                    body,
+                    serde_json::json!({
+                        "NodeKey":key,"Version":ts_capabilityversion::CapabilityVersion::CURRENT,
+                        "Name":"_acme-challenge.node.invalid","Value":"synthetic","Type":"TXT"
+                    })
+                );
+                reply
+                    .send_response(
+                        ts_http_util::Response::builder()
+                            .status(status)
+                            .body(())
+                            .unwrap(),
+                        true,
+                    )
+                    .unwrap();
+                });
+                }
+                while h2.accept().await.is_some() {}
+                while let Some(done) = handlers.join_next().await {
+                    done.unwrap();
+                }
+            });
+            let conn = ts_http_util::http2::connect(client).await.unwrap();
+            let writer = DnsWriter::new("https://control.invalid/".parse().unwrap(), key, conn);
+            for ok in [true, false] {
+                assert_eq!(
+                    writer
+                        .set_txt("_acme-challenge.node.invalid", "synthetic")
+                        .await
+                        .is_ok(),
+                    ok
+                );
+            }
+            drop(writer);
+            task.await.unwrap();
+        })
+        .await
+        .unwrap();
+    }
+}

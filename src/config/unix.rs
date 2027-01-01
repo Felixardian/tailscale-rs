@@ -16,11 +16,7 @@ pub async fn check_perms(f: &mut tokio::fs::File) -> std::io::Result<bool> {
     let meta = f.metadata().await?;
     let mode = meta.permissions().mode() & 0o777;
 
-    if mode == 0o600 {
-        return Ok(true);
-    }
-
-    Ok(false)
+    Ok(mode == 0o600)
 }
 
 /// Set the permissions on `f` to `0600`.
