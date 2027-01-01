@@ -7,8 +7,9 @@ Do not sync to upstream `main` between releases.
 
 - Base: upstream tag `v0.8.1` (`b677521`).
 - Consumer: netlab-core pins this branch by git rev in `[patch.crates-io]`
-  for `tailscale`, `ts_runtime`, `ts_control`, `ts_dataplane`, `ts_derp`,
-  `ts_netcheck`. Other `ts_*` crates stay on crates.io `=0.8.1`.
+  for `tailscale` and **every** `ts_*` crate in its graph. Patching only
+  the hooked crates splits type identity (fork-internal `ts_transport`
+  vs crates.io `ts_transport`), so the whole SDK graph moves together.
 - `kameo` is a separate upstream; its shutdown-tolerance patch remains
   vendored in netlab-core for now.
 
