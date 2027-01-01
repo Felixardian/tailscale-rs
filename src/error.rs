@@ -5,6 +5,12 @@ use crate::netstack::Error as NetstackError;
 /// Errors that may occur while interacting with a device.
 #[derive(Debug, thiserror::Error, Clone, Copy, Eq, PartialEq)]
 pub enum Error {
+    /// A platform bridge is required or has been revoked.
+    #[error("host underlay unavailable")]
+    UnderlayUnavailable,
+    /// Platform socket protection failed during startup.
+    #[error("socket protection failed")]
+    ProtectFailed,
     /// An operation timed-out.
     ///
     /// This error can often be handled by retrying.

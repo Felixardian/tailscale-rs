@@ -35,7 +35,7 @@ use kameo::{
     actor::ActorRef,
     message::{Context, Message, StreamMessage},
 };
-use tokio::net::UdpSocket;
+use slice_underlay::{GuardedUdp as UdpSocket, NetworkState};
 use tokio_stream::wrappers::UnboundedReceiverStream;
 use ts_bart::RoutingTable;
 use ts_control::{Endpoint, EndpointType};
@@ -48,11 +48,12 @@ use crate::{dataplane::DataplaneActor, disco::SendDisco, env::Env, netmon, stunn
 pub struct DirectActor {
     transport_id: UnderlayTransportId,
 
-    sock4: Arc<UdpSocket>,
+    sock4: Option<Arc<UdpSocket>>,
     sock6: Option<Arc<UdpSocket>>,
 
     tx: Tx<FromUnderlay>,
 
+    mapped: Option<SocketAddr>,
     stun_addr: Option<SocketAddr>,
     addrs_v4: Vec<Endpoint>,
     addrs_v6: Vec<Endpoint>,
@@ -65,7 +66,7 @@ pub struct DirectActor {
 #[derive(Clone, Debug)]
 pub struct NewEndpoints(pub Arc<[Endpoint]>);
 
-struct UdpRx(io::Result<HashMap<SocketAddr, Vec<PacketMut>>>);
+struct UdpRx(u64, io::Result<HashMap<SocketAddr, Vec<PacketMut>>>);
 struct UdpTx(ToUnderlay);
 
 impl DirectActor {
@@ -76,6 +77,10 @@ impl DirectActor {
                     .iter()
                     .copied()
                     .chain(self.addrs_v6.iter().copied())
+                    .chain(self.mapped.into_iter().map(|endpoint| Endpoint {
+                        endpoint,
+                        ty: EndpointType::PortMapped,
+                    }))
                     .chain(self.stun_addr.into_iter().map(|addr| Endpoint {
                         endpoint: addr,
                         ty: EndpointType::Stun,
@@ -87,7 +92,7 @@ impl DirectActor {
 
     fn sock(&self, ipv4: bool) -> Option<&UdpSocket> {
         if ipv4 {
-            Some(self.sock4.as_ref())
+            self.sock4.as_deref()
         } else {
             self.sock6.as_deref()
         }
@@ -96,46 +101,55 @@ impl DirectActor {
 
 impl kameo::Actor for DirectActor {
     type Args = Env;
-    type Error = crate::Error;
+    type Error = io::Error;
 
     async fn on_start(env: Self::Args, slf: ActorRef<Self>) -> Result<Self, Self::Error> {
         let (id, rx, tx) = env
             .ask::<DataplaneActor, _>(None, crate::dataplane::NewUnderlayTransport, true)
-            .await?;
+            .await
+            .map_err(io::Error::other)?;
 
-        let sock4 = UdpSocket::bind("0.0.0.0:0").await.unwrap();
-        let sock4 = Arc::new(sock4);
-        tracing::debug!(transport_id = ?id, local_addr = %sock4.local_addr().unwrap(), "direct udp4 socket bound");
-
-        slf.attach_stream(udp_rx(sock4.clone()).boxed(), (), ());
-
-        let sock6 = UdpSocket::bind("[::]:0").await.ok().map(Arc::new);
-        if let Some(sock6) = sock6.as_ref() {
-            tracing::debug!(transport_id = ?id, local_addr = %sock6.local_addr().unwrap(), "direct udp6 socket bound");
-            slf.attach_stream(udp_rx(sock6.clone()).boxed(), (), ());
-        } else {
-            tracing::debug!("could not bind ipv6 direct");
+        // Subscribe before reading the initial generation. The stream keeps
+        // only the latest snapshot when a selector delivers a burst of events.
+        if env.network.managed() {
+            slf.attach_stream(
+                tokio_stream::wrappers::WatchStream::new(env.network.subscribe()),
+                (),
+                (),
+            );
         }
-
         slf.attach_stream(UnboundedReceiverStream::new(rx).map(UdpTx), (), ());
 
-        env.subscribe::<StunAddress>(&slf).await?;
-        env.subscribe::<Arc<netmon::State>>(&slf).await?;
-        env.subscribe::<SendDisco>(&slf).await?;
+        env.subscribe::<StunAddress>(&slf)
+            .await
+            .map_err(io::Error::other)?;
+        env.subscribe::<Arc<netmon::State>>(&slf)
+            .await
+            .map_err(io::Error::other)?;
+        env.subscribe::<SendDisco>(&slf)
+            .await
+            .map_err(io::Error::other)?;
 
-        env.register(None, &slf).await?;
+        env.register(None, &slf).await.map_err(io::Error::other)?;
 
-        Ok(Self {
+        let mut actor = Self {
             transport_id: id,
-            sock4,
-            sock6,
+            sock4: None,
+            sock6: None,
             env,
+            mapped: None,
             stun_addr: None,
             addrs_v4: vec![],
             addrs_v6: vec![],
             reachable: Default::default(),
             tx,
-        })
+        };
+        if !actor.env.network.managed()
+            || (actor.env.policy.is_some() && actor.env.network.state().online)
+        {
+            actor.bind_sockets(&slf, actor.env.network.state().epoch)?;
+        }
+        Ok(actor)
     }
 }
 
@@ -143,19 +157,15 @@ impl kameo::Actor for DirectActor {
 impl DirectActor {
     #[message]
     pub async fn send_stun(&self, buf: BytesMut, ep: SocketAddr) -> io::Result<()> {
-        let sock = match (ep.is_ipv4(), self.sock6.as_deref()) {
-            (true, _) => self.sock4.as_ref(),
-            (false, Some(x)) => x,
-            (false, None) => {
-                return Err(io::ErrorKind::AddrNotAvailable.into());
-            }
-        };
-
+        let sock = self
+            .sock(ep.is_ipv4())
+            .ok_or(io::ErrorKind::AddrNotAvailable)?;
         sock.send_to(&buf, ep).await.map(|_| ())
     }
 }
 
 fn udp_rx(sock: impl Borrow<UdpSocket>) -> impl Stream<Item = UdpRx> {
+    let epoch = sock.borrow().epoch();
     // Required capacity to receive a UDP datagram. Any smaller and data may technically be dropped
     // with a large MTU or a large fragmented packet. The receive buffer below always has this size.
     const REQUIRED_CAPACITY: usize = u16::MAX as _;
@@ -189,7 +199,7 @@ fn udp_rx(sock: impl Borrow<UdpSocket>) -> impl Stream<Item = UdpRx> {
 
         Ok(Some((v.into_iter().into_group_map(), (sock, buf))))
     })
-    .map(UdpRx)
+    .map(move |packet| UdpRx(epoch, packet))
 }
 
 impl Message<SendDisco> for DirectActor {
@@ -264,11 +274,15 @@ impl Message<Arc<netmon::State>> for DirectActor {
                 continue;
             }
 
-            let Some(port) = self
-                .sock(ip.is_ipv4())
-                .map(|x| x.local_addr().unwrap().port())
-            else {
+            let Some(socket) = self.sock(ip.is_ipv4()) else {
                 continue;
+            };
+            let port = match socket.local_addr() {
+                Ok(addr) => addr.port(),
+                Err(e) => {
+                    tracing::error!(error = %e, "reading bound UDP address");
+                    continue;
+                }
             };
 
             let sockaddr = SocketAddr::new(ip, port);
@@ -304,7 +318,9 @@ impl Message<Arc<netmon::State>> for DirectActor {
             self.reachable.insert(addr, ());
         }
 
-        self.publish_endpoints().await.unwrap()
+        if let Err(e) = self.publish_endpoints().await {
+            tracing::error!(error = %e, "publishing direct endpoints");
+        }
     }
 }
 
@@ -312,8 +328,13 @@ impl Message<StunAddress> for DirectActor {
     type Reply = ();
 
     async fn handle(&mut self, msg: StunAddress, _ctx: &mut Context<Self, Self::Reply>) {
+        if msg.epoch != self.env.network.state().epoch || !self.env.network.state().online {
+            return;
+        }
         self.stun_addr = Some(msg.addr);
-        self.publish_endpoints().await.unwrap()
+        if let Err(e) = self.publish_endpoints().await {
+            tracing::error!(error = %e, "publishing direct endpoints");
+        }
     }
 }
 
@@ -365,10 +386,14 @@ impl Message<StreamMessage<UdpRx, (), ()>> for DirectActor {
     async fn handle(
         &mut self,
         msg: StreamMessage<UdpRx, (), ()>,
-        _ctx: &mut Context<Self, Self::Reply>,
+        ctx: &mut Context<Self, Self::Reply>,
     ) {
         let msg = match msg {
-            StreamMessage::Next(msg) => msg.0,
+            StreamMessage::Next(UdpRx(epoch, result))
+                if self.env.network.state().epoch == epoch && self.env.network.state().online =>
+            {
+                result
+            }
             StreamMessage::Finished(_) => {
                 tracing::warn!("udp rx stream shut down, closing");
                 return;
@@ -386,18 +411,164 @@ impl Message<StreamMessage<UdpRx, (), ()>> for DirectActor {
                 for (ep, pkts) in mp {
                     tracing::trace!(who = %ep, n_pkts = pkts.len(), "udp rx batch (by sender)");
 
-                    self.tx
+                    if self
+                        .tx
                         .send((self.transport_id, DynEndpoint::udp(ep), pkts))
-                        .unwrap();
+                        .is_err()
+                    {
+                        tracing::warn!("dataplane queue closed, dropping udp rx batch");
+                    }
                 }
             }
             Err(e) if ACCEPTABLE_ERR.contains(&e.kind()) => {
                 tracing::error!(error = %e, "udp receive error");
             }
             Err(e) => {
-                tracing::error!(error = %e, "unrecoverable error, die");
-                panic!()
+                // Let the permanent supervisor restart a failed receiver without
+                // unwinding the actor on a late driver-shutdown error.
+                tracing::error!(error = %e, "stopping failed UDP receiver");
+                ctx.stop();
             }
+        }
+    }
+}
+
+impl DirectActor {
+    fn bind_sockets(&mut self, slf: &ActorRef<Self>, epoch: u64) -> io::Result<()> {
+        let port = self.env.policy.as_ref().map_or(0, |p| p.listen_port());
+        let v4 = self
+            .env
+            .network
+            .bind_udp((Ipv4Addr::UNSPECIFIED, port).into())?;
+        let v6 = match self
+            .env
+            .network
+            .bind_udp((Ipv6Addr::UNSPECIFIED, port).into())
+        {
+            Ok(s) => Some(s),
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    ErrorKind::PermissionDenied | ErrorKind::NetworkDown
+                ) =>
+            {
+                return Err(e);
+            }
+            Err(e) => {
+                tracing::debug!(error=%e,"IPv6 socket unavailable");
+                None
+            }
+        };
+        // Discard both families if the host changed while either was being prepared.
+        if v4.epoch() != epoch || self.env.network.state().epoch != epoch {
+            return Err(ErrorKind::NetworkDown.into());
+        }
+        if let Some(policy) = &self.env.policy
+            && let Some(rx) = policy.map_port(self.env.network.clone(), v4.local_addr()?.port())
+        {
+            let network = self.env.network.clone();
+            slf.attach_stream(
+                tokio_stream::wrappers::WatchStream::new(rx)
+                    .map(move |addr| Mapping(epoch, addr))
+                    .take_until(async move { network.invalidated(epoch).await })
+                    .boxed(),
+                (),
+                (),
+            );
+        }
+        self.sock4 = Some(Arc::new(v4));
+        self.sock6 = v6.map(Arc::new);
+        for sock in self.sock4.iter().chain(self.sock6.iter()) {
+            let network = self.env.network.clone();
+            slf.attach_stream(
+                udp_rx(sock.clone())
+                    .take_until(async move { network.invalidated(epoch).await })
+                    .boxed(),
+                (),
+                (),
+            );
+        }
+        Ok(())
+    }
+}
+
+impl Message<StreamMessage<NetworkState, (), ()>> for DirectActor {
+    type Reply = ();
+    async fn handle(
+        &mut self,
+        msg: StreamMessage<NetworkState, (), ()>,
+        ctx: &mut Context<Self, ()>,
+    ) {
+        let StreamMessage::Next(state) = msg else {
+            return;
+        };
+        if self.env.network.state() != state {
+            return;
+        }
+        // A native node binds synchronously at startup so failure cannot
+        // race the first registration. Do not bind the same epoch twice.
+        if state.online
+            && self
+                .sock4
+                .as_ref()
+                .is_some_and(|s| s.epoch() == state.epoch)
+        {
+            if let Err(e) = self.env.publish(state).await {
+                tracing::error!(error=%e,"publishing initial underlay");
+            }
+            return;
+        }
+        self.mapped = None;
+        self.sock4 = None;
+        self.sock6 = None;
+        self.stun_addr = None;
+        self.addrs_v4.clear();
+        self.addrs_v6.clear();
+        self.reachable.clear();
+        if state.online
+            && let Err(e) = self.bind_sockets(ctx.actor_ref(), state.epoch)
+        {
+            tracing::error!(error=%e, "direct socket preparation failed");
+            if self.env.policy.is_some() && self.env.network.state() == state {
+                self.env.network.close();
+                return;
+            }
+        }
+        if self.env.network.state() != state {
+            return;
+        }
+        if let Err(e) = self.publish_endpoints().await {
+            tracing::error!(error=%e, "clearing direct endpoints");
+        }
+        // The retained signal follows rebind so STUN never races socket setup.
+        if let Err(e) = self.env.publish(state).await {
+            tracing::error!(error=%e, "publishing network snapshot");
+        }
+    }
+}
+
+// The first mailbox round trip cannot complete before bind_sockets succeeds.
+// This also propagates startup failure without cloning an io::Error.
+pub(crate) struct Bound;
+impl Message<Bound> for DirectActor {
+    type Reply = ();
+    async fn handle(&mut self, _: Bound, _: &mut Context<Self, ()>) {}
+}
+
+struct Mapping(u64, Option<SocketAddr>);
+
+impl Message<StreamMessage<Mapping, (), ()>> for DirectActor {
+    type Reply = ();
+    async fn handle(&mut self, msg: StreamMessage<Mapping, (), ()>, _: &mut Context<Self, ()>) {
+        let StreamMessage::Next(Mapping(epoch, addr)) = msg else {
+            return;
+        };
+        if self.env.network.state().epoch != epoch || self.mapped == addr {
+            return;
+        }
+        self.mapped = addr;
+        if let Err(e) = self.publish_endpoints().await {
+            tracing::error!(error = %e, "publishing mapped endpoint");
         }
     }
 }

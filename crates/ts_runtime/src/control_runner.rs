@@ -145,7 +145,7 @@ impl kameo::Actor for ControlRunner {
                         .await;
 
                         if let Err(RegistrationError::MachineNotAuthorized(Some(u))) = result {
-                            tracing::warn!(auth_url = %u, "machine not authorized");
+                            tracing::warn!("machine not authorized");
                             followup = Some(u.clone());
 
                             let Some(aref) = aref.upgrade() else {
@@ -338,16 +338,21 @@ impl ControlRunner {
             return;
         };
 
-        self.with_map_request(false, async |req| {
-            send_map_request(
-                req,
-                &self.params.config.server_url.join("machine/map").unwrap(),
-                conn,
-            )
+        let map_url = match self.params.config.server_url.join("machine/map") {
+            Ok(url) => url,
+            Err(e) => {
+                tracing::error!(error = %e, "invalid map URL");
+                return;
+            }
+        };
+        if let Err(e) = self
+            .with_map_request(false, async |req| {
+                send_map_request(req, &map_url, conn).await
+            })
             .await
-        })
-        .await
-        .unwrap();
+        {
+            tracing::error!(error = %e, "updating map request");
+        }
     }
 }
 
@@ -402,14 +407,27 @@ impl Message<RegisterResult> for ControlRunner {
         self.state
             .update(RegState::Registered(conn.clone()), AuthResponse::Authorized);
 
-        let reader = self
+        let map_url = match self.params.config.server_url.join("machine/map") {
+            Ok(url) => url,
+            Err(e) => {
+                tracing::error!(error = %e, "invalid map stream URL");
+                ctx.stop();
+                return;
+            }
+        };
+        let reader = match self
             .with_map_request(true, async |req| {
-                let map_url = self.params.config.server_url.join("machine/map").unwrap();
-
                 send_map_request(req, &map_url, &conn).await
             })
             .await
-            .unwrap();
+        {
+            Ok(reader) => reader,
+            Err(e) => {
+                tracing::error!(error = %e, "starting map stream");
+                ctx.stop();
+                return;
+            }
+        };
 
         let stream = map_stream(reader).map(Arc::new);
 
@@ -462,11 +480,14 @@ impl Message<StreamMessage<Arc<StateUpdate>, (), ()>> for ControlRunner {
                     true,
                 )
                 .await
-                .unwrap()
+                .unwrap_or(false)
         {
             tracing::trace!(new_dial_plan = ?dial_plan);
         }
 
+        if let (Some(policy), Some(dns)) = (&self.params.env.policy, &msg.dns) {
+            policy.dns(dns.clone());
+        }
         if let Some(node) = msg.node.as_ref() {
             self.self_node = Some(node.clone());
         }
@@ -477,7 +498,11 @@ impl Message<StreamMessage<Arc<StateUpdate>, (), ()>> for ControlRunner {
             for (id, region) in derp_map {
                 txn.DerpMap.insert(*id, region.clone());
             }
-            txn.commit().unwrap();
+            if let Err(e) = txn.commit() {
+                tracing::error!(error = %e, "DERP map commit failed");
+                ctx.stop();
+                return;
+            }
         }
 
         if let Err(e) = self.params.env.publish(msg).await {
@@ -564,8 +589,14 @@ impl kameo::Actor for DialerActor {
 impl DialerActor {
     #[message]
     async fn dial_next(&mut self, url: url::Url) -> Result<HttpConn, ts_control::Error> {
+        self.env.network.online().await.map_err(|_| {
+            ts_control::Error::Internal(
+                ts_control::InternalErrorKind::Protect,
+                ts_control::Operation::ConnectToControlServer,
+            )
+        })?;
         self.dialer
-            .full_connect_next(&url, &self.env.keys.machine_keys)
+            .full_connect_next_with_underlay(&self.env.network, &url, &self.env.keys.machine_keys)
             .await
     }
 

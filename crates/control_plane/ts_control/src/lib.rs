@@ -21,7 +21,10 @@ mod node;
 
 use std::fmt;
 
-pub use client::{FilterUpdate, PeerUpdate, RegistrationError, StateUpdate, connect, register};
+pub use client::{
+    DnsView, FilterUpdate, PeerUpdate, RegistrationError, StateUpdate, connect,
+    connect_with_underlay, register,
+};
 #[doc(inline)]
 pub use config::{Config, DEFAULT_CONTROL_SERVER};
 pub use control_dialer::{ControlDialer, TcpDialer, complete_connection};
@@ -84,6 +87,9 @@ pub enum InternalErrorKind {
     /// An error in serialization or deserialization.
     SerDe,
     /// An error in I/O.
+    /// The host rejected a socket before use.
+    Protect,
+    /// An I/O operation failed.
     Io,
     /// An invalid message format.
     MessageFormat,
@@ -104,6 +110,7 @@ impl fmt::Display for InternalErrorKind {
             InternalErrorKind::Url => write!(f, "URL parsing error"),
             InternalErrorKind::Http => write!(f, "unsuccessful HTTP request or upgrade"),
             InternalErrorKind::SerDe => write!(f, "serialization/deserialization error"),
+            InternalErrorKind::Protect => write!(f, "socket protection failed"),
             InternalErrorKind::Io => write!(f, "I/O error"),
             InternalErrorKind::MessageFormat => write!(f, "message format error"),
             InternalErrorKind::Utf8 => write!(f, "invalid UTF8"),

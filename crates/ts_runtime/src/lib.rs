@@ -27,6 +27,8 @@ mod netstack_actor;
 mod packetfilter;
 mod path_discoverer;
 pub mod peer_tracker;
+/// Optional, instance-local netmap and forwarding policy.
+pub mod policy;
 mod registry;
 mod retained_bus;
 mod route_updater;
@@ -48,8 +50,12 @@ pub struct Runtime {
 /// Configuration for starting a [`Runtime`].
 #[derive(Debug, Clone)]
 pub struct Config {
+    /// Network shared by this runtime only.
+    pub network: slice_underlay::Underlay,
     /// The control configuration to use.
     pub control_config: ts_control::Config,
+    /// Extra local restrictions for this device, installed before any I/O.
+    pub policy: Option<Arc<dyn policy::NodePolicy>>,
     /// The auth key to use to connect to the control server.
     pub auth_key: Option<String>,
     /// The keys to use.
@@ -61,8 +67,10 @@ impl kameo::Actor for Runtime {
     type Args = Config;
 
     async fn on_start(config: Config, slf: ActorRef<Self>) -> Result<Self, Self::Error> {
-        let env = Env::new(config.keys);
+        let mut env = Env::new(config.keys);
+        env.policy = config.policy;
 
+        env.network = config.network;
         env.bus.link(&slf).await;
         env.scheduler.link(&slf).await;
         env.registry.link(&slf).await;
@@ -86,9 +94,13 @@ impl kameo::Actor for Runtime {
         disco::Disco::supervise(&slf, env.clone()).spawn().await;
 
         Multiderp::supervise(&slf, env.clone()).spawn().await;
-        direct::DirectActor::supervise(&slf, env.clone())
+        let direct = direct::DirectActor::supervise(&slf, env.clone())
             .spawn()
             .await;
+        // The endpoint must own its requested port before registration.
+        if env.policy.is_some() && env.network.managed() {
+            direct.ask(direct::Bound).await?;
+        }
 
         route_updater::RouteUpdater::supervise(&slf, (env.clone(), netstack_id))
             .spawn()
@@ -104,7 +116,9 @@ impl kameo::Actor for Runtime {
             .spawn()
             .await;
 
-        if let Some(mon) = ts_netmon::platform_mon() {
+        if (!env.network.managed() || (env.policy.is_some() && !cfg!(target_os = "android")))
+            && let Some(mon) = ts_netmon::platform_mon()
+        {
             netmon::NetmonActor::supervise(&slf, (env.clone(), Arc::new(mon)))
                 .spawn()
                 .await;

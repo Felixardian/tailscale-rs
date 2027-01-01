@@ -116,23 +116,25 @@ where
     ) -> Result<(), Self::Error> {
         tracing::trace!(?slf, ?reason, "task stopping");
 
-        // Unwrap is safe: on_stop is called exactly once and the option is always populated by
-        // actor construction.
-        //
-        // This ensures that the task is aborted at the end of this scope if it's not already
-        // finished (checked in the next block).
-        let handle = self.0.take().unwrap();
-
-        if handle.is_finished()
-            && let Err(e) = handle.detach().await
-        {
-            // The task was never canceled because it was still in the abort handle (the
-            // only way this particular task would be canceled), so the error must be due to
-            // a panic. Rethrow it here to make it appear as this actor's panic to kameo.
-            std::panic::resume_unwind(e.into_panic())
+        let Some(handle) = self.0.take() else {
+            return Ok(());
+        };
+        // Join even when termination races shutdown. Abort is a no-op for
+        // completed tasks and cannot overwrite an already recorded panic.
+        handle.abort();
+        if let Err(e) = handle.detach().await {
+            rethrow_worker_panic(e);
         }
 
         Ok(())
+    }
+}
+
+/// Rethrow a worker task's panic, if it panicked. Cancellation (e.g. runtime
+/// teardown aborting a pending worker before `on_stop`) is not an error here.
+fn rethrow_worker_panic(e: tokio::task::JoinError) {
+    if let Ok(payload) = e.try_into_panic() {
+        std::panic::resume_unwind(payload)
     }
 }
 
@@ -242,5 +244,26 @@ mod test {
 
         let result = task.get_shutdown_result().unwrap().unwrap_err();
         assert!(matches!(result, HookError::Panicked(_)));
+    }
+
+    #[tokio::test]
+    async fn cancelled_worker_is_not_rethrown() {
+        // Runtime teardown cancels a pending worker before on_stop; that
+        // JoinError must not turn into a panic via into_panic().
+        let handle = tokio::spawn(std::future::pending::<()>());
+        handle.abort();
+        let err = handle.await.unwrap_err();
+        assert!(err.is_cancelled());
+        rethrow_worker_panic(err);
+    }
+
+    #[tokio::test]
+    async fn panicked_worker_is_rethrown() {
+        let handle = tokio::spawn(async { panic!("worker boom") });
+        let err = handle.await.unwrap_err();
+        assert!(err.is_panic());
+        let caught = std::panic::catch_unwind(AssertUnwindSafe(|| rethrow_worker_panic(err)));
+        let payload = caught.unwrap_err();
+        assert_eq!(payload.downcast_ref::<&str>(), Some(&"worker boom"));
     }
 }

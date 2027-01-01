@@ -1,10 +1,8 @@
 use core::fmt::{Debug, Formatter};
+use slice_underlay::GuardedTcp as TcpStream;
 use std::time::Instant;
 
-use tokio::{
-    io::{AsyncRead, AsyncWrite},
-    net::TcpStream,
-};
+use tokio::io::{AsyncRead, AsyncWrite};
 use tokio_util::future::FutureExt;
 use ts_bitset::BitsetDyn;
 use ts_capabilityversion::CapabilityVersion;
@@ -35,7 +33,22 @@ impl Default for ControlDialer {
 /// Creates a TCP connection on the basis of a specific [`DialCandidate`].
 ///
 /// Produced by [`ControlDialer::next_dialer`].
-pub trait TcpDialer {
+pub trait TcpDialer: Sized {
+    /// Use the default network. Disabled by default on Android.
+    fn dial(
+        self,
+        host: &str,
+        port: u16,
+    ) -> impl Future<Output = tokio::io::Result<TcpStream>> + Send
+    where
+        Self: Send,
+    {
+        async move {
+            self.dial_with_underlay(&slice_underlay::Underlay::default(), host, port)
+                .await
+        }
+    }
+
     /// Open a TCP connection using the [`DialCandidate`] assigned to this dialer.
     ///
     /// - `host` is used if the [`DialCandidate`] requires DNS lookup.
@@ -44,8 +57,9 @@ pub trait TcpDialer {
     ///
     /// Calling this function marks the current candidate as "attempted": the next call to
     /// [`ControlDialer::next_dialer`] will use the next available candidate.
-    fn dial(
+    fn dial_with_underlay(
         self,
+        network: &slice_underlay::Underlay,
         host: &str,
         port: u16,
     ) -> impl Future<Output = tokio::io::Result<TcpStream>> + Send;
@@ -78,9 +92,14 @@ impl Debug for ControlTcpDialer<'_> {
 }
 
 impl TcpDialer for ControlTcpDialer<'_> {
-    async fn dial(self, host: &str, port: u16) -> tokio::io::Result<TcpStream> {
+    async fn dial_with_underlay(
+        self,
+        network: &slice_underlay::Underlay,
+        host: &str,
+        port: u16,
+    ) -> tokio::io::Result<TcpStream> {
         match self {
-            ControlTcpDialer::UseDns => TcpStream::connect(format!("{host}:{port}")).await,
+            ControlTcpDialer::UseDns => network.connect(host, port).await,
             ControlTcpDialer::Planned {
                 candidate,
                 attempted: used,
@@ -90,7 +109,8 @@ impl TcpDialer for ControlTcpDialer<'_> {
 
                 match candidate.mode {
                     DialMode::Ip(ip) => {
-                        TcpStream::connect((ip, port))
+                        network
+                            .connect_addr((ip, port).into())
                             .timeout(candidate.timeout)
                             .await?
                     }
@@ -190,6 +210,21 @@ impl ControlDialer {
         url: &Url,
         machine_keys: &ts_keys::MachineKeyPair,
     ) -> Result<Http2<BytesBody>, Error> {
+        self.full_connect_next_with_underlay(
+            &slice_underlay::Underlay::default(),
+            url,
+            machine_keys,
+        )
+        .await
+    }
+
+    /// Use the per-device network for every connection attempt.
+    pub async fn full_connect_next_with_underlay(
+        &mut self,
+        network: &slice_underlay::Underlay,
+        url: &Url,
+        machine_keys: &ts_keys::MachineKeyPair,
+    ) -> Result<Http2<BytesBody>, Error> {
         let next = self.next_dialer();
         tracing::trace!(selected_control_dialer = ?next);
 
@@ -198,17 +233,27 @@ impl ControlDialer {
             .port_or_known_default()
             .ok_or_else(|| Error::InvalidUrl(url.clone()))?;
 
-        let conn = next.dial(host, port).await.map_err(|e| {
-            tracing::error!(error = %e, %url, %host, port, "dialing tcp");
-            Error::Internal(InternalErrorKind::Io, Operation::ConnectToControlServer)
-        })?;
+        let conn = next
+            .dial_with_underlay(network, host, port)
+            .await
+            .map_err(|e| {
+                tracing::error!(error = %e, %url, %host, port, "dialing tcp");
+                Error::Internal(
+                    if e.kind() == std::io::ErrorKind::PermissionDenied {
+                        InternalErrorKind::Protect
+                    } else {
+                        InternalErrorKind::Io
+                    },
+                    Operation::ConnectToControlServer,
+                )
+            })?;
 
         tracing::debug!(
             remote_endpoint = ?conn.peer_addr(),
             "tcp connection to control"
         );
 
-        let client = complete_connection(url, machine_keys, conn).await?;
+        let client = complete_connection_with_underlay(network, url, machine_keys, conn).await?;
 
         Ok(client)
     }
@@ -220,6 +265,25 @@ impl ControlDialer {
 /// `url`'s scheme is `https`. Then upgrades the connection over ts2021 and establishes an
 /// inner http2 connection.
 pub async fn complete_connection<Io>(
+    url: &Url,
+    machine_keys: &ts_keys::MachineKeyPair,
+    stream: Io,
+) -> Result<Http2<BytesBody>, Error>
+where
+    Io: AsyncRead + AsyncWrite + Send + Unpin + 'static,
+{
+    complete_connection_with_underlay(
+        &slice_underlay::Underlay::default(),
+        url,
+        machine_keys,
+        stream,
+    )
+    .await
+}
+
+/// Use the per-device network for every connection attempt.
+pub async fn complete_connection_with_underlay<Io>(
+    network: &slice_underlay::Underlay,
     url: &Url,
     machine_keys: &ts_keys::MachineKeyPair,
     stream: Io,
@@ -246,7 +310,7 @@ where
             return Err(Error::InvalidUrl(url.clone()));
         }
     };
-    let control_public_key = crate::client::fetch_control_key(url).await?;
+    let control_public_key = crate::client::fetch_control_key_with_underlay(network, url).await?;
 
     let (handshake, init_msg) = ts_control_noise::Handshake::initialize(
         &crate::client::CONTROL_PROTOCOL_VERSION,

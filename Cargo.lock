@@ -4705,6 +4705,16 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "0c790de23124f9ab44544d7ac05d60440adc586479ce501c1d6d7da3cd8c9cf5"
 
 [[package]]
+name = "slice-underlay"
+version = "0.1.0"
+dependencies = [
+ "socket2",
+ "tokio",
+ "tokio-stream",
+ "tracing",
+]
+
+[[package]]
 name = "smallbox"
 version = "0.8.9"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -5018,6 +5028,7 @@ dependencies = [
  "russh",
  "serde",
  "serde_json",
+ "slice-underlay",
  "tempfile",
  "thiserror 2.0.21",
  "tokio",
@@ -5751,6 +5762,7 @@ dependencies = [
  "pin-project-lite",
  "serde",
  "serde_json",
+ "slice-underlay",
  "thiserror 2.0.21",
  "tokio",
  "tokio-util",
@@ -5842,6 +5854,7 @@ dependencies = [
  "reqwest",
  "serde",
  "serde_json",
+ "slice-underlay",
  "thiserror 2.0.21",
  "tokio",
  "tokio-util",
@@ -5994,6 +6007,7 @@ dependencies = [
  "bytes",
  "reqwest",
  "serde_json",
+ "slice-underlay",
  "stun-rs",
  "thiserror 2.0.21",
  "tokio",
@@ -6165,6 +6179,7 @@ dependencies = [
  "kameo",
  "kameo_actors",
  "rand 0.10.4",
+ "slice-underlay",
  "smallvec",
  "smol_str",
  "thiserror 2.0.21",

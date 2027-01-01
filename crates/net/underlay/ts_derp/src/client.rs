@@ -31,10 +31,28 @@ pub struct Client<Io> {
 
 /// Establish and upgrade a http connection to the derp region.
 #[tracing::instrument(skip_all, err)]
+#[cfg(test)]
 pub async fn connect<'c>(
     region: impl IntoIterator<Item = &'c ServerConnInfo>,
 ) -> Result<Option<DefaultIo>, Error> {
-    let Some((conn, _, addr)) = crate::dial::dial_region_tls(region).await.unwrap() else {
+    connect_with_underlay(&slice_underlay::Underlay::default(), region).await
+}
+
+/// Use the per-device network for every connection attempt.
+pub async fn connect_with_underlay<'c>(
+    network: &slice_underlay::Underlay,
+    region: impl IntoIterator<Item = &'c ServerConnInfo>,
+) -> Result<Option<DefaultIo>, Error> {
+    let Some((conn, _, addr)) = crate::dial::dial_region_tls_with_underlay(network, region)
+        .await
+        .map_err(|e| {
+            if e == crate::dial::Error::Protect {
+                std::io::Error::new(std::io::ErrorKind::PermissionDenied, e)
+            } else {
+                std::io::Error::other(e)
+            }
+        })?
+    else {
         return Ok(None);
     };
 
@@ -187,7 +205,12 @@ where
                     tracing::trace!(payload = ?pong.payload, "pong");
                 }
                 FrameType::PeerGone => {
-                    let (gone, _rest) = frame.as_type::<PeerGone>().unwrap();
+                    let (gone, _rest) = frame.as_type::<PeerGone>().ok_or_else(|| {
+                        frame::Error::InvalidFrameBody(
+                            frame.header.typ,
+                            "missing or truncated body".into(),
+                        )
+                    })?;
 
                     tracing::debug!(
                         peer = %gone.key,
@@ -196,7 +219,13 @@ where
                     );
                 }
                 FrameType::RecvPacket => {
-                    let (recv, payload) = frame.as_type::<frame::RecvPacket>().unwrap();
+                    let (recv, payload) =
+                        frame.as_type::<frame::RecvPacket>().ok_or_else(|| {
+                            frame::Error::InvalidFrameBody(
+                                frame.header.typ,
+                                "missing or truncated body".into(),
+                            )
+                        })?;
 
                     return Ok((recv.src, payload.into()));
                 }
@@ -214,7 +243,21 @@ impl Client<DefaultIo> {
         region: impl IntoIterator<Item = &'c ServerConnInfo>,
         node_keypair: &NodeKeyPair,
     ) -> Result<Self, Error> {
-        let conn = connect(region).await?.unwrap();
+        Self::connect_with_underlay(&slice_underlay::Underlay::default(), region, node_keypair)
+            .await
+    }
+
+    /// Use the per-device network for every connection attempt.
+    pub async fn connect_with_underlay<'c>(
+        network: &slice_underlay::Underlay,
+        region: impl IntoIterator<Item = &'c ServerConnInfo>,
+        node_keypair: &NodeKeyPair,
+    ) -> Result<Self, Error> {
+        let conn = connect_with_underlay(network, region)
+            .await?
+            .ok_or_else(|| {
+                std::io::Error::new(std::io::ErrorKind::NotConnected, "no reachable DERP server")
+            })?;
 
         Client::handshake(conn, node_keypair).await
     }
@@ -313,5 +356,21 @@ where
             .recv_one()
             .await
             .map(|(k, pkt)| (DynEndpoint::derp(k), [pkt]))]
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    // Regression (batch 129): an empty/unreachable region used to panic at
+    // the `connect(..).await?.unwrap()` site (runtime-drop unlisted 217).
+    #[tokio::test]
+    async fn connect_empty_region_errors_instead_of_panicking() {
+        let keypair = NodeKeyPair::random();
+        let result = Client::<DefaultIo>::connect([] as [&ServerConnInfo; 0], &keypair).await;
+        assert!(result.is_err());
+        let none = connect([] as [&ServerConnInfo; 0]).await.unwrap();
+        assert!(none.is_none());
     }
 }

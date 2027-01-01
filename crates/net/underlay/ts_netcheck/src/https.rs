@@ -49,7 +49,7 @@ impl From<ts_derp::dial::Error> for Error {
         use ts_derp::dial;
 
         match value {
-            dial::Error::Io => Error::Io,
+            dial::Error::Io | dial::Error::Protect => Error::Io,
             dial::Error::InvalidParam => Error::InvalidParam,
         }
     }
@@ -108,6 +108,15 @@ pub async fn measure_https_latency<'c>(
     servers: impl IntoIterator<Item = &'c ServerConnInfo>,
     config: Config,
 ) -> Option<(Duration, &'c ServerConnInfo, SocketAddr)> {
+    measure_https_latency_with_underlay(&slice_underlay::Underlay::default(), servers, config).await
+}
+
+/// Use the per-device network for every connection attempt.
+pub async fn measure_https_latency_with_underlay<'c>(
+    network: &slice_underlay::Underlay,
+    servers: impl IntoIterator<Item = &'c ServerConnInfo>,
+    config: Config,
+) -> Option<(Duration, &'c ServerConnInfo, SocketAddr)> {
     if config.n_samples == 0 {
         tracing::warn!("requested to measure https latency with 0 samples");
         return None;
@@ -120,17 +129,18 @@ pub async fn measure_https_latency<'c>(
     let mut servers = servers.into_iter();
 
     loop {
-        let (conn, server, remote) = match ts_derp::dial::dial_region_tls(&mut servers).await {
-            Ok(Some(x)) => x,
-            Ok(None) => {
-                tracing::warn!("ran out of servers to dial");
-                return None;
-            }
-            Err(e) => {
-                tracing::error!(error = %e, "dialing tls");
-                continue;
-            }
-        };
+        let (conn, server, remote) =
+            match ts_derp::dial::dial_region_tls_with_underlay(network, &mut servers).await {
+                Ok(Some(x)) => x,
+                Ok(None) => {
+                    tracing::warn!("ran out of servers to dial");
+                    return None;
+                }
+                Err(e) => {
+                    tracing::error!(error = %e, "dialing tls");
+                    continue;
+                }
+            };
 
         match measure_server_latency(conn, server, &config).await {
             Ok(dur) => return Some((dur, server, remote)),

@@ -39,6 +39,8 @@ pub enum InternalErrorKind {
     Http,
     SerDe,
     MessageFormat,
+    /// The host rejected a socket before use.
+    Protect,
     Io,
     ChallengeLength,
     NoiseHandshake,
@@ -51,6 +53,7 @@ impl fmt::Display for InternalErrorKind {
             InternalErrorKind::Http => write!(f, "unsuccessful HTTP request or upgrade"),
             InternalErrorKind::SerDe => write!(f, "serialization/deserialization error"),
             InternalErrorKind::MessageFormat => write!(f, "message format error"),
+            InternalErrorKind::Protect => write!(f, "socket protection failed"),
             InternalErrorKind::Io => write!(f, "I/O error"),
             InternalErrorKind::ChallengeLength => write!(f, "challenge too long"),
             InternalErrorKind::NoiseHandshake => write!(f, "error in Noise handshake"),
@@ -59,6 +62,11 @@ impl fmt::Display for InternalErrorKind {
 }
 
 impl ConnectionError {
+    /// True only when this particular attempt was denied.
+    pub fn protection_failed(&self) -> bool {
+        matches!(self, Self::Internal(InternalErrorKind::Protect))
+    }
+
     fn io_error(field: &'static str, stage: &'static str, err: std::io::Error) -> Self {
         tracing::error!("could not read {field} from {stage} message: {err}");
 
@@ -133,6 +141,7 @@ impl From<InternalErrorKind> for crate::InternalErrorKind {
             InternalErrorKind::Http => crate::InternalErrorKind::Http,
             InternalErrorKind::SerDe => crate::InternalErrorKind::SerDe,
             InternalErrorKind::MessageFormat => crate::InternalErrorKind::MessageFormat,
+            InternalErrorKind::Protect => crate::InternalErrorKind::Protect,
             InternalErrorKind::Io => crate::InternalErrorKind::Io,
             InternalErrorKind::ChallengeLength => crate::InternalErrorKind::Challenge,
             InternalErrorKind::NoiseHandshake => crate::InternalErrorKind::NoiseHandshake,
@@ -162,9 +171,23 @@ pub async fn connect(
     control_url: &Url,
     machine_keys: &MachineKeyPair,
 ) -> Result<Http2<BytesBody>, ConnectionError> {
-    let h1_client = connect_h1(control_url).await?;
+    connect_with_underlay(
+        &slice_underlay::Underlay::default(),
+        control_url,
+        machine_keys,
+    )
+    .await
+}
 
-    let control_public_key = fetch_control_key(control_url).await?;
+/// Use the per-device network for every connection attempt.
+pub async fn connect_with_underlay(
+    network: &slice_underlay::Underlay,
+    control_url: &Url,
+    machine_keys: &MachineKeyPair,
+) -> Result<Http2<BytesBody>, ConnectionError> {
+    let h1_client = connect_h1(network, control_url).await?;
+
+    let control_public_key = fetch_control_key_with_underlay(network, control_url).await?;
 
     let (handshake, init_msg) = ts_control_noise::Handshake::initialize(
         &CONTROL_PROTOCOL_VERSION,
@@ -187,12 +210,33 @@ pub async fn connect(
 
 /// Connect an HTTP/1.1 client to the control server, using TLS for https://
 /// URLs and plain TCP for http:// URLs.
-async fn connect_h1(url: &Url) -> Result<ts_http_util::Http1<EmptyBody>, ConnectionError> {
+async fn connect_h1(
+    network: &slice_underlay::Underlay,
+    url: &Url,
+) -> Result<ts_http_util::Http1<EmptyBody>, ConnectionError> {
+    let host = url
+        .host_str()
+        .ok_or(ConnectionError::Internal(InternalErrorKind::Url))?;
+    let port = url
+        .port_or_known_default()
+        .ok_or(ConnectionError::Internal(InternalErrorKind::Url))?;
+    let tcp = network.connect(host, port).await.map_err(|e| {
+        if e.kind() == std::io::ErrorKind::PermissionDenied {
+            ConnectionError::Internal(InternalErrorKind::Protect)
+        } else {
+            ConnectionError::io_error("tcp", "dial", e)
+        }
+    })?;
     if url.scheme() == "http" {
-        Ok(ts_http_util::http1::connect_tcp(url).await?)
-    } else {
-        Ok(ts_http_util::http1::connect_tls(url).await?)
+        return Ok(ts_http_util::http1::connect(tcp).await?);
     }
+    let name = ts_tls_util::server_name(url)
+        .ok_or(ConnectionError::Internal(InternalErrorKind::Url))?
+        .to_owned();
+    let tls = ts_tls_util::connect_alpn(name, tcp, [b"http/1.1".to_vec()])
+        .await
+        .map_err(|e| ConnectionError::io_error("tls", "dial", e))?;
+    Ok(ts_http_util::http1::connect(tls).await?)
 }
 
 /// Fetch the control server's [`MachinePublicKey`], which is used to encrypt the Noise connection
@@ -204,6 +248,14 @@ async fn connect_h1(url: &Url) -> Result<ts_http_util::Http1<EmptyBody>, Connect
 /// ONLY for integration testing, where it's not practical to issue valid certs.
 #[tracing::instrument(skip_all, fields(%control_url), ret, err, level = "trace")]
 pub async fn fetch_control_key(control_url: &Url) -> Result<MachinePublicKey, ConnectionError> {
+    fetch_control_key_with_underlay(&slice_underlay::Underlay::default(), control_url).await
+}
+
+/// Use the per-device network for every connection attempt.
+pub async fn fetch_control_key_with_underlay(
+    network: &slice_underlay::Underlay,
+    control_url: &Url,
+) -> Result<MachinePublicKey, ConnectionError> {
     let mut key_url = control_url.join("/key")?;
 
     #[cfg(not(feature = "insecure-keyfetch"))]
@@ -217,7 +269,7 @@ pub async fn fetch_control_key(control_url: &Url) -> Result<MachinePublicKey, Co
         .query_pairs_mut()
         .extend_pairs([("v", CapabilityVersion::CURRENT.to_string())]);
 
-    let client = connect_h1(&key_url).await?;
+    let client = connect_h1(network, &key_url).await?;
     let response = client.get(&key_url, None).await?;
     if !response.status().is_success() {
         let status = response.status();

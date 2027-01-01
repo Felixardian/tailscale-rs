@@ -11,6 +11,7 @@ license.workspace = true
 rust-version.workspace = true
 
 [dependencies]
+slice-underlay.workspace = true
 # Our crates.
 ts_control.workspace = true
 ts_http_util.workspace = true

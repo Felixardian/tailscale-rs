@@ -59,6 +59,15 @@ pub fn latency_map_key(id: RegionId) -> String {
 /// mean per-region sample time.
 #[tracing::instrument(skip_all)]
 pub async fn measure_derp_map(map: &DerpMap, config: &Config) -> Vec<RegionResult> {
+    measure_derp_map_with_underlay(&slice_underlay::Underlay::default(), map, config).await
+}
+
+/// Use the per-device network for every connection attempt.
+pub async fn measure_derp_map_with_underlay(
+    network: &slice_underlay::Underlay,
+    map: &DerpMap,
+    config: &Config,
+) -> Vec<RegionResult> {
     let mut joinset = tokio::task::JoinSet::new();
 
     for (&id, region) in map {
@@ -72,10 +81,12 @@ pub async fn measure_derp_map(map: &DerpMap, config: &Config) -> Vec<RegionResul
 
         let config = config.https;
 
+        let network = network.clone();
         joinset.spawn(async move {
-            let sample_info = crate::measure_https_latency(&servers, config)
-                .await
-                .map(|(dur, _info, addr)| (dur, addr));
+            let sample_info =
+                crate::https::measure_https_latency_with_underlay(&network, &servers, config)
+                    .await
+                    .map(|(dur, _info, addr)| (dur, addr));
 
             Result::<_, crate::https::Error>::Ok((id, latency_map_key, sample_info))
         });

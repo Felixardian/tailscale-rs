@@ -12,6 +12,7 @@ license.workspace = true
 rust-version.workspace = true
 
 [dependencies]
+slice-underlay.workspace = true
 # Our crates.
 ts_bitset.workspace = true
 ts_capabilityversion = { workspace = true, features = ["serde"] }

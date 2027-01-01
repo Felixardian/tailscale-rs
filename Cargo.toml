@@ -33,6 +33,7 @@ members = [
     "tools/checks",
     "tools/ts_devtools",
     "crates/ts_runtime",
+    "crates/netlab/slice-underlay",
     "crates/utils/ts_actor",
     "crates/utils/ts_cli_util",
     "crates/utils/ts_http_util",
@@ -58,6 +59,7 @@ repository = "https://github.com/tailscale/tailscale-rs"
 rust-version = "1.92.0"
 
 [workspace.dependencies]
+slice-underlay = { path = "crates/netlab/slice-underlay" }
 aead = "0.6"
 aws-lc-rs = { version = "1.19", default-features = false, features = ["aws-lc-sys", "prebuilt-nasm"] }
 base64 = "0.23"
@@ -216,6 +218,7 @@ ts_runtime.workspace = true
 ts_control.workspace = true
 ts_netstack_smoltcp = { workspace = true, features = ["tokio"] }
 ts_keys.workspace = true
+slice-underlay.workspace = true
 
 axum = { version = "0.8", optional = true }
 bytes = { workspace = true, optional = true }

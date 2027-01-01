@@ -67,6 +67,7 @@ impl kameo::Actor for PeerTracker {
 
     async fn on_start(env: Self::Args, slf: ActorRef<Self>) -> Result<Self, Self::Error> {
         env.subscribe::<Arc<ts_control::StateUpdate>>(&slf).await?;
+        env.subscribe::<slice_underlay::NetworkState>(&slf).await?;
         env.register(None, &slf).await?;
 
         Ok(Self {
@@ -189,6 +190,7 @@ pub use msg_impl::*;
 
 #[derive(Debug, Clone, Default)]
 pub(crate) struct PeerState {
+    pub local: Option<Node>,
     pub deletions: HashSet<PeerId>,
     pub upserts: HashSet<PeerId>,
 }
@@ -199,9 +201,21 @@ impl Message<Arc<ts_control::StateUpdate>> for PeerTracker {
     async fn handle(
         &mut self,
         msg: Arc<ts_control::StateUpdate>,
-        _ctx: &mut Context<Self, Self::Reply>,
+        ctx: &mut Context<Self, Self::Reply>,
     ) {
+        let local = self.env.policy.as_ref().and(msg.node.as_ref()).cloned();
         let Some(peer_update) = &msg.peer_update else {
+            if local.is_some()
+                && let Err(e) = self
+                    .env
+                    .publish(Arc::new(PeerState {
+                        local,
+                        ..Default::default()
+                    }))
+                    .await
+            {
+                tracing::error!(error = %e, "publishing self update");
+            }
             return;
         };
 
@@ -289,8 +303,10 @@ impl Message<Arc<ts_control::StateUpdate>> for PeerTracker {
                     tracing::error!(error = %e, "discarding peer update");
                     return;
                 }
-                Err(ts_kv_store::Error::TransactionFailed) => {
-                    panic!("Committing transaction failed");
+                Err(e @ ts_kv_store::Error::TransactionFailed) => {
+                    tracing::error!(error = %e, "peer transaction rolled back");
+                    ctx.stop();
+                    return;
                 }
             }
         }
@@ -299,7 +315,11 @@ impl Message<Arc<ts_control::StateUpdate>> for PeerTracker {
 
         if let Err(e) = self
             .env
-            .publish(Arc::new(PeerState { upserts, deletions }))
+            .publish(Arc::new(PeerState {
+                local,
+                upserts,
+                deletions,
+            }))
             .await
         {
             tracing::error!(error = %e, "publishing peer state update");
@@ -345,6 +365,33 @@ impl PeerTracker {
                     reply.send(self.get_route(ip.into()));
                 }
             }
+        }
+    }
+}
+
+// Keep control's authoritative records. Recompute consumers' derived state
+// after invalidation, even if the next map update contains no peer delta.
+impl Message<slice_underlay::NetworkState> for PeerTracker {
+    type Reply = ();
+    async fn handle(&mut self, state: slice_underlay::NetworkState, _: &mut Context<Self, ()>) {
+        if self.env.network.state() != state {
+            return;
+        }
+        let upserts = self
+            .env
+            .kv_store()
+            .Peers
+            .with_iter(KV_OWNER, |it| it.map(|(id, _)| *id).collect());
+        if let Err(e) = self
+            .env
+            .publish(Arc::new(PeerState {
+                upserts,
+                deletions: Default::default(),
+                local: None,
+            }))
+            .await
+        {
+            tracing::error!(error=%e, "refreshing peer state");
         }
     }
 }

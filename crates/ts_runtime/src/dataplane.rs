@@ -20,6 +20,7 @@ use crate::{
     Error, Task,
     env::Env,
     packetfilter::PacketFilterState,
+    path_discoverer::PeerRtt,
     peer_tracker::PeerState,
     route_updater::{PeerRouteUpdate, SelfRouteUpdate},
     src_filter::SourceFilterState,
@@ -27,7 +28,14 @@ use crate::{
 
 const KV_OWNER: ts_kv_store::Owner = ts_kv_store::Owner("dataplane");
 
+#[cfg(feature = "offline-node")]
+#[path = "offline.rs"]
+pub(crate) mod offline;
+
 pub struct DataplaneActor {
+    // Do not rely on application traffic to probe alternative exits.
+    active: ActivePeers,
+    exits: Vec<ts_transport::PeerId>,
     dataplane: Arc<ts_dataplane::async_tokio::DataPlane>,
     env: Env,
 }
@@ -123,6 +131,9 @@ impl kameo::Actor for DataplaneActor {
             (),
         );
 
+        if env.policy.as_ref().is_some_and(|p| p.probe_exits()) {
+            env.subscribe::<PeerRtt>(&slf).await?;
+        }
         env.subscribe::<PeerRouteUpdate>(&slf).await?;
         env.subscribe::<SelfRouteUpdate>(&slf).await?;
         env.subscribe::<PacketFilterState>(&slf).await?;
@@ -139,7 +150,12 @@ impl kameo::Actor for DataplaneActor {
         tracing::trace!("dataplane running");
         env.register(None, &slf).await?;
 
-        Ok(Self { dataplane, env })
+        Ok(Self {
+            dataplane,
+            env,
+            active: Default::default(),
+            exits: Vec::new(),
+        })
     }
 }
 
@@ -187,7 +203,8 @@ impl Message<StreamMessage<DiscoInternal, (), ()>> for DataplaneActor {
                     // SAFETY: we just parsed this from the same buffer, so type/version are set correctly.
                     |buf| unsafe { Packet::from_bytes_unchecked(buf) },
                 )
-                .unwrap();
+                .map_err(|_| tracing::error!("invalid disco packet after queue handoff"))
+                .ok()?;
 
                 let pkt = IncomingDiscoMsg {
                     transport: transport_id,
@@ -200,8 +217,11 @@ impl Message<StreamMessage<DiscoInternal, (), ()>> for DataplaneActor {
                 Some(pkt)
             });
 
-            if let Some(pkt) = pkt {
-                self.env.publish_noretain(pkt).await.unwrap();
+            if let Some(pkt) = pkt
+                && let Err(e) = self.env.publish_noretain(pkt).await
+            {
+                // Teardown can stop the bus before this handler publishes.
+                tracing::error!(error = %e, "publishing incoming disco message");
             }
         }
     }
@@ -221,14 +241,17 @@ impl Message<StreamMessage<StunInternal, (), ()>> for DataplaneActor {
         };
 
         for pkt in pkts {
-            self.env
+            if let Err(e) = self
+                .env
                 .publish_noretain(IncomingStunMsg {
                     transport: transport_id,
                     pkt: pkt.freeze(),
                     sender: ep.clone(),
                 })
                 .await
-                .unwrap();
+            {
+                tracing::error!(error = %e, "publishing incoming stun message");
+            }
         }
     }
 }
@@ -256,7 +279,20 @@ impl Message<StreamMessage<ActivePeers, (), ()>> for DataplaneActor {
 
         tracing::debug!(active_peers = ?peers, "new active_peers");
 
-        self.env.publish(peers).await.unwrap();
+        self.active = peers;
+        self.publish_active().await;
+    }
+}
+
+impl DataplaneActor {
+    async fn publish_active(&self) {
+        let mut peers = self.active.clone();
+        if !self.exits.is_empty() {
+            Arc::make_mut(&mut peers).extend(self.exits.iter().copied());
+        }
+        if let Err(e) = self.env.publish(peers).await {
+            tracing::error!(error = %e, "publishing active peers");
+        }
     }
 }
 
@@ -267,7 +303,9 @@ impl Message<PeerRouteUpdate> for DataplaneActor {
         tracing::trace!("applying peer route update");
 
         let dp = &mut *self.dataplane.inner().await;
-        dp.or_out.swap(msg.inner.overlay_out_routes.clone());
+        if self.env.policy.is_none() {
+            dp.or_out.swap(msg.inner.overlay_out_routes.clone());
+        }
 
         dp.ur_out.table = msg.inner.underlay_routes.clone();
     }
@@ -292,7 +330,10 @@ impl Message<PacketFilterState> for DataplaneActor {
     async fn handle(&mut self, msg: PacketFilterState, _ctx: &mut Context<Self, Self::Reply>) {
         {
             let dp = &mut *self.dataplane.inner().await;
-            dp.packet_filter = msg.0;
+            dp.packet_filter = match &self.env.policy {
+                Some(policy) => Arc::new(crate::policy::Intersection(msg.0, policy.clone())),
+                None => msg.0,
+            };
         }
 
         tracing::trace!("applied new packet filter");
@@ -305,7 +346,9 @@ impl Message<SourceFilterState> for DataplaneActor {
     async fn handle(&mut self, msg: SourceFilterState, _ctx: &mut Context<Self, Self::Reply>) {
         {
             let dp = &mut *self.dataplane.inner().await;
-            dp.src_filter_in = msg.0;
+            if self.env.policy.is_none() {
+                dp.src_filter_in = msg.0;
+            }
         }
 
         tracing::trace!("applied new source filter");
@@ -334,8 +377,50 @@ impl Message<Arc<PeerState>> for DataplaneActor {
             for delete in &msg.deletions {
                 wg.remove_peer(ts_tunnel::PeerId(delete.0));
             }
+
+            // Change both directions while packet processing is paused. Rebuild
+            // from the committed KV snapshot, never from a partial delta.
+            if let Some(policy) = &self.env.policy {
+                let snapshot: Vec<_> = peers.into_iter().map(|(id, node)| (*id, node)).collect();
+                if policy.probe_exits() {
+                    self.exits = snapshot
+                        .iter()
+                        .filter_map(|(id, peer)| {
+                            (matches!(peer.status, ts_control::NodeStatus::Online)
+                                && peer.accepted_routes.iter().any(|r| r.prefix_len() == 0))
+                            .then_some(*id)
+                        })
+                        .collect();
+                }
+                crate::policy::install(&mut dp, policy.as_ref(), msg.local.as_ref(), &snapshot);
+            }
         }
 
+        if self.env.policy.as_ref().is_some_and(|p| p.probe_exits()) {
+            self.publish_active().await;
+        }
         tracing::trace!("applied new peer state");
+    }
+}
+
+impl Message<PeerRtt> for DataplaneActor {
+    type Reply = ();
+    async fn handle(&mut self, msg: PeerRtt, _: &mut Context<Self, ()>) {
+        let Some(policy) = &self.env.policy else {
+            return;
+        };
+        let mut dp = self.dataplane.inner().await;
+        if msg.epoch != self.env.network.state().epoch || !self.exits.contains(&msg.peer) {
+            return;
+        }
+        let peers = &self.env.kv_store().begin_ro_transaction(KV_OWNER).Peers;
+        let Some(node) = peers.get(&msg.peer) else {
+            return;
+        };
+        if node.disco_key != Some(msg.disco) || !policy.rtt(&node, msg.sample) {
+            return;
+        }
+        let snapshot: Vec<_> = peers.into_iter().map(|(id, node)| (*id, node)).collect();
+        crate::policy::install(&mut dp, policy.as_ref(), None, &snapshot);
     }
 }

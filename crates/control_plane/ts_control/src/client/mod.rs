@@ -13,9 +13,12 @@ mod prefixed_reader;
 mod register;
 
 pub use connect::{
-    CONTROL_PROTOCOL_VERSION, connect, fetch_control_key, read_challenge_packet, upgrade_ts2021,
+    CONTROL_PROTOCOL_VERSION, connect, connect_with_underlay, fetch_control_key,
+    fetch_control_key_with_underlay, read_challenge_packet, upgrade_ts2021,
 };
-pub use map_stream::{FilterUpdate, PeerUpdate, StateUpdate, map_stream, send_map_request};
+pub use map_stream::{
+    DnsView, FilterUpdate, PeerUpdate, StateUpdate, map_stream, send_map_request,
+};
 pub use ping::handle_ping;
 pub use register::{RegistrationError, register};
 

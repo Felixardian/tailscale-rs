@@ -1,4 +1,5 @@
 use std::{
+    ops::ControlFlow,
     sync::Arc,
     time::{Duration, Instant},
 };
@@ -69,8 +70,25 @@ impl Uniderp {
 }
 
 async fn start_runner(mut runner: Runner) {
-    if let Err(e) = runner.run().await {
-        tracing::error!(error = %e, region_id = %runner.region_id, "running derp client");
+    let network = runner.network.clone();
+    // Keep the home/traffic policy of run(). Drop both pending dials and
+    // established transports on generation change before selecting a new one.
+    while let Ok(state) = network.online().await {
+        tokio::select! {
+            biased;
+            _ = network.invalidated(state.epoch) => continue,
+            result = runner.run() => match result {
+                Ok(()) => return,
+                Err(e) => {
+                    tracing::error!(error=%e, region_id=%runner.region_id, "running derp client");
+                    if !network.managed() { return; }
+                    tokio::select! {
+                        _ = network.invalidated(state.epoch) => {},
+                        _ = tokio::time::sleep(Duration::from_secs(2)) => {},
+                    }
+                }
+            }
+        }
     }
 }
 
@@ -99,6 +117,7 @@ impl kameo::Actor for Uniderp {
             .await?;
 
         let runner = Runner {
+            network: args.env.network.clone(),
             region_id: args.region_id,
             region: args.region,
             transport_id,
@@ -182,7 +201,7 @@ impl Message<ts_kv_store_kameo::Message<kv::Notification>> for Uniderp {
                         self.runner_state.region = region;
 
                         self.task.unlink(ctx.actor_ref()).await;
-                        self.task.stop_gracefully().await.unwrap();
+                        let _ = self.task.stop_gracefully().await;
                         self.task
                             .wait_for_shutdown_with_result(|e| {
                                 if let Err(e) = e {
@@ -210,6 +229,7 @@ impl Message<ts_kv_store_kameo::Message<kv::Notification>> for Uniderp {
 
 #[derive(Clone)]
 struct Runner {
+    network: slice_underlay::Underlay,
     region_id: RegionId,
     region: DerpRegion,
     transport_id: UnderlayTransportId,
@@ -219,38 +239,54 @@ struct Runner {
     keys: NodeKeyPair,
 }
 
+enum Activity {
+    Home,
+    Packet(DynEndpoint, Vec<PacketMut>),
+}
+
 impl Runner {
     const INACTIVITY_TIMEOUT: Duration = Duration::from_secs(10);
 
     #[tracing::instrument(skip_all, fields(region_id = %self.region_id))]
     async fn run(&mut self) -> Result<(), ts_derp::Error> {
         loop {
-            let pending = self.wait_for_activity().await;
+            let pending = match self.wait_for_activity().await {
+                Some(Activity::Packet(ep, packets)) => Some((ep, packets)),
+                Some(Activity::Home) => None,
+                None => return Ok(()),
+            };
             let transport = self.connect(pending).await?;
-            self.run_transport(transport).await?;
+            if self.run_transport(transport).await?.is_break() {
+                return Ok(());
+            }
         }
     }
 
     #[tracing::instrument(skip_all, level = "trace")]
-    async fn wait_for_activity(&mut self) -> Option<(DynEndpoint, Vec<PacketMut>)> {
+    async fn wait_for_activity(&mut self) -> Option<Activity> {
         tracing::trace!("waiting for packet activity or for this to become home derp");
 
         let mut from_dataplane = self.from_dataplane.lock().await;
 
-        while !*self.home_derp_rx.borrow_and_update() {
+        loop {
+            if self.home_derp_rx.has_changed().is_err() || from_dataplane.is_closed() {
+                return None;
+            }
+            if *self.home_derp_rx.borrow_and_update() {
+                return Some(Activity::Home);
+            }
             tokio::select! {
-                _ = self.home_derp_rx.changed() => {
+                changed = self.home_derp_rx.changed() => {
+                    changed.ok()?;
                     tracing::trace!(is_home_derp = *self.home_derp_rx.borrow());
                 },
 
                 from_net = from_dataplane.recv() => {
                     tracing::trace!("received packet to send");
-                    return from_net;
+                    return from_net.map(|(ep, packets)| Activity::Packet(ep, packets));
                 }
             }
         }
-
-        None
     }
 
     #[tracing::instrument(skip_all, level = "trace")]
@@ -260,7 +296,12 @@ impl Runner {
     ) -> Result<impl UnderlayTransport<Error = ts_derp::Error> + 'static, ts_derp::Error> {
         tracing::trace!("establishing derp connection");
 
-        let transport = ts_derp::DefaultClient::connect(&self.region.servers, &self.keys).await?;
+        let transport = ts_derp::DefaultClient::connect_with_underlay(
+            &self.network,
+            &self.region.servers,
+            &self.keys,
+        )
+        .await?;
 
         if let Some((info, pending)) = pending {
             tracing::trace!("sending queued packet");
@@ -274,7 +315,7 @@ impl Runner {
     async fn run_transport(
         &mut self,
         transport: impl UnderlayTransport<Error = ts_derp::Error>,
-    ) -> Result<(), ts_derp::Error> {
+    ) -> Result<ControlFlow<()>, ts_derp::Error> {
         let mut last_activity = Instant::now();
         let mut from_dataplane = self.from_dataplane.lock().await;
 
@@ -296,7 +337,7 @@ impl Runner {
 
                         let Ok(()) = self.to_dataplane.send((self.transport_id, ep, pkts)) else {
                             tracing::error!(parent: &span, "underlay receive channel closed");
-                            break;
+                            return Ok(ControlFlow::Break(()));
                         };
                     }
                 },
@@ -306,7 +347,7 @@ impl Runner {
 
                     let Some((ep, pkts)) = from_net else {
                         tracing::warn!(parent: &span, "transport queue closed");
-                        return Ok(());
+                        return Ok(ControlFlow::Break(()));
                     };
 
                     tracing::trace!(parent: &span, ?ep, packets = pkts.len(), "packets to derp server");
@@ -317,11 +358,12 @@ impl Runner {
                 _ = option_timeout(inactivity_timeout) => {
                     if !*self.home_derp_rx.borrow_and_update() {
                         tracing::trace!(parent: &span, "timed out and not home derp, closing derp conn");
-                        return Ok(());
+                        return Ok(ControlFlow::Continue(()));
                     }
                 },
 
-                _ = self.home_derp_rx.changed() => {
+                changed = self.home_derp_rx.changed() => {
+                    if changed.is_err() { return Ok(ControlFlow::Break(())); }
                     tracing::trace!(is_home_derp = *self.home_derp_rx.borrow());
                 },
             }
@@ -333,5 +375,188 @@ async fn option_timeout(duration: Option<Instant>) {
     match duration {
         Some(dur) => tokio::time::sleep_until(dur.into()).await,
         None => core::future::pending().await,
+    }
+}
+
+#[cfg(test)]
+mod shutdown_tests {
+    use super::*;
+    use tokio::sync::mpsc::unbounded_channel;
+
+    use crate::{
+        direct::DirectActor,
+        peer_tracker::{PeerState, PeerTracker},
+    };
+    use slice_underlay::{
+        NetworkEvent::*, ProtectHook, Resolver, SocketHandle, SocketKind, Underlay,
+    };
+    use tokio::sync::mpsc::UnboundedSender;
+
+    struct Host(UnboundedSender<(SocketKind, u64)>);
+    impl ProtectHook for Host {
+        fn protect(&self, _: SocketHandle<'_>, kind: SocketKind, epoch: u64) -> bool {
+            self.0.send((kind, epoch)).unwrap();
+            // Allow binding, reject every TCP attempt before connect.
+            kind == SocketKind::Udp
+        }
+    }
+    impl Resolver for Host {
+        fn resolve<'a>(
+            &'a self,
+            _: &'a str,
+            _: u64,
+        ) -> std::pin::Pin<
+            Box<dyn Future<Output = std::io::Result<Vec<std::net::IpAddr>>> + Send + 'a>,
+        > {
+            Box::pin(async { Err(std::io::ErrorKind::AddrNotAvailable.into()) })
+        }
+    }
+
+    struct Observer(UnboundedSender<()>);
+    impl kameo::Actor for Observer {
+        type Args = (Env, UnboundedSender<()>);
+        type Error = crate::Error;
+        async fn on_start(
+            (env, out): Self::Args,
+            slf: ActorRef<Self>,
+        ) -> Result<Self, Self::Error> {
+            env.subscribe::<Arc<PeerState>>(&slf).await?;
+            Ok(Self(out))
+        }
+    }
+    impl Message<Arc<PeerState>> for Observer {
+        type Reply = ();
+        async fn handle(&mut self, _: Arc<PeerState>, _: &mut Context<Self, ()>) {
+            let _ = self.0.send(());
+        }
+    }
+
+    #[tokio::test]
+    async fn real_network_events_rebind_refresh_and_restart_a_home_runner() {
+        tokio::time::timeout(Duration::from_secs(8), async {
+            let (out, mut attempts) = unbounded_channel();
+            let host = Arc::new(Host(out));
+            let mut env = Env::new(ts_keys::PersistState::default().into());
+            let network = Underlay::new(host.clone(), host);
+            env.network = network.clone();
+            let (observed, mut peers) = unbounded_channel();
+            let observer = Observer::spawn((env.clone(), observed));
+            observer.wait_for_startup_result().await.unwrap();
+            let tracker = PeerTracker::spawn(env.clone());
+            tracker.wait_for_startup_result().await.unwrap();
+            let plane = crate::dataplane::DataplaneActor::spawn(env.clone());
+            plane.wait_for_startup_result().await.unwrap();
+            let direct = DirectActor::spawn(env.clone());
+            direct
+                .wait_for_startup_with_result(|result| assert!(result.is_ok()))
+                .await;
+            peers.recv().await.unwrap(); // retained initial offline snapshot
+            let (_watch_tx, home_derp_rx) = watch::channel(true);
+            let (_tx, rx) = unbounded_channel();
+            let (to_dataplane, _down) = unbounded_channel();
+            let mut runner = Runner {
+                network: env.network.clone(),
+                region_id: RegionId(std::num::NonZeroU32::MIN),
+                region: DerpRegion {
+                    info: ts_derp::RegionInfo {
+                        name: String::new(),
+                        code: String::new(),
+                        no_measure_no_home: false,
+                    },
+                    servers: vec![],
+                },
+                transport_id: 0.into(),
+                home_derp_rx,
+                to_dataplane,
+                from_dataplane: Arc::new(Mutex::new(rx)),
+                keys: env.keys.node_keys.clone(),
+            };
+
+            let mut server = ts_derp::ServerConnInfo::default_from_url(
+                &"https://offline.invalid".parse().unwrap(),
+            )
+            .unwrap();
+            server.ipv4 = ts_derp::IpUsage::FixedAddr(std::net::Ipv4Addr::LOCALHOST);
+            server.ipv6 = ts_derp::IpUsage::Disable;
+            runner.region.servers.push(server);
+            let task = tokio::spawn(start_runner(runner));
+            for (epoch, event) in [
+                (1, Up),
+                (2, DefaultChanged),
+                (3, DnsChanged),
+                (4, Down),
+                (5, DnsChanged),
+                (6, Up),
+            ] {
+                network.publish(epoch, event).unwrap();
+                peers.recv().await.unwrap();
+                if matches!(epoch, 4 | 5) {
+                    assert!(attempts.try_recv().is_err());
+                } else {
+                    let mut udp = 0;
+                    let mut tcp = 0;
+                    for _ in 0..3 {
+                        let (kind, generation) = attempts.recv().await.unwrap();
+                        assert_eq!(epoch, generation);
+                        match kind {
+                            SocketKind::Tcp => tcp += 1,
+                            SocketKind::Udp => udp += 1,
+                        }
+                    }
+                    assert_eq!((udp, tcp), (2, 1));
+                    assert_eq!(network.last_protect_failure(), Some(epoch));
+                }
+            }
+            network.close();
+            task.await.unwrap();
+            direct.kill();
+            tracker.kill();
+            plane.kill();
+            observer.kill();
+            direct.wait_for_shutdown().await;
+        })
+        .await
+        .expect("actor bridge stalled");
+    }
+
+    #[tokio::test]
+    async fn closure_ends_runner_but_no_servers_is_an_error() {
+        let env = Env::new(ts_keys::PersistState::default().into());
+        for first in 0..3 {
+            let (watch_tx, home_derp_rx) = watch::channel(first != 1);
+            let (tx, rx) = unbounded_channel();
+            let (to_dataplane, _down) = unbounded_channel();
+            let mut runner = Runner {
+                network: env.network.clone(),
+                region_id: RegionId(std::num::NonZeroU32::MIN),
+                region: DerpRegion {
+                    info: ts_derp::RegionInfo {
+                        name: String::new(),
+                        code: String::new(),
+                        no_measure_no_home: false,
+                    },
+                    servers: vec![],
+                },
+                transport_id: 0.into(),
+                home_derp_rx,
+                to_dataplane,
+                from_dataplane: Arc::new(Mutex::new(rx)),
+                keys: env.keys.node_keys.clone(),
+            };
+            match first {
+                0 => drop(watch_tx),
+                1 => drop(tx),
+                _ => {}
+            }
+            let outcome = tokio::time::timeout(Duration::from_secs(1), runner.run())
+                .await
+                .expect("runner stuck");
+            if first == 2 {
+                assert!(matches!(outcome, Err(ts_derp::Error::IoFailure(e))
+                    if e.kind() == std::io::ErrorKind::NotConnected));
+            } else {
+                assert!(outcome.is_ok());
+            }
+        }
     }
 }
