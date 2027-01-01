@@ -429,6 +429,18 @@ impl Device {
             .map_err(Into::into)
     }
 
+    /// Bind a caller-selected local endpoint before the first SYN.
+    pub async fn tcp_connect_from(
+        &self,
+        local: SocketAddr,
+        remote: SocketAddr,
+    ) -> Result<netstack::TcpStream, Error> {
+        self.channel()?
+            .tcp_connect(local, remote)
+            .await
+            .map_err(Into::into)
+    }
+
     /// Attempt to gracefully shut down this device's runtime.
     ///
     /// If this device is unique, the device will be shut down. If there are other references

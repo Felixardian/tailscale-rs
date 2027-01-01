@@ -453,6 +453,13 @@ impl Message<RegisterResult> for ControlRunner {
             self.update_map_request().await;
         }
         let policy = self.params.env.policy.clone();
+        if let Some(policy) = &policy {
+            policy.dns_writer(ts_control::client::DnsWriter::new(
+                self.params.config.server_url.clone(),
+                self.params.env.keys.node_keys.public,
+                conn,
+            ));
+        }
         let stream = map_stream_with(reader, move |frame, first| {
             if let Some(policy) = &policy {
                 policy.observe_map(frame, first);

@@ -99,7 +99,7 @@ impl TcpDialer for ControlTcpDialer<'_> {
         port: u16,
     ) -> tokio::io::Result<TcpStream> {
         match self {
-            ControlTcpDialer::UseDns => network.connect(host, port).await,
+            ControlTcpDialer::UseDns => network.connect_control(host, port).await,
             ControlTcpDialer::Planned {
                 candidate,
                 attempted: used,
@@ -110,13 +110,11 @@ impl TcpDialer for ControlTcpDialer<'_> {
                 match candidate.mode {
                     DialMode::Ip(ip) => {
                         network
-                            .connect_addr((ip, port).into())
+                            .connect_control(&ip.to_string(), port)
                             .timeout(candidate.timeout)
                             .await?
                     }
-                    DialMode::Ace { .. } => {
-                        unimplemented!()
-                    }
+                    DialMode::Ace { .. } => Err(std::io::ErrorKind::Unsupported.into()),
                 }
             }
         }

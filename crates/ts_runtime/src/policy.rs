@@ -21,6 +21,8 @@ pub struct Routes {
     pub block: Vec<IpNet>,
 }
 
+pub use ts_dataplane::{FlowPolicy, FlowRoute};
+
 /// Return path through this device's normal overlay router and WireGuard peers.
 /// A retained handle never keeps the data plane alive.
 #[derive(Clone)]
@@ -44,6 +46,12 @@ pub trait NodePolicy: Debug + Send + Sync {
     fn host_info<'a>(&'a self, _info: &mut ts_control::HostInfo<'a>) {}
     /// Borrow one incoming control frame, without retaining its transport buffer.
     fn observe_map(&self, _frame: &ts_control::MapResponse<'_>, _first: bool) {}
+    /// Registered control connection, restricted to DNS TXT updates.
+    fn dns_writer(&self, _writer: ts_control::client::DnsWriter) {}
+    /// Optional per-packet default route decisions and traffic observations.
+    fn flow_policy(&self) -> Option<Arc<dyn FlowPolicy>> {
+        None
+    }
     /// Offer an authenticated, filtered packet before the built-in stack.
     /// Returning true consumes it. Never called on raw underlay traffic.
     fn intercept(&self, _packet: &[u8], _output: &OverlayOutput) -> bool {
@@ -100,15 +108,29 @@ pub(crate) fn install(
                 .map(move |net| (net.trunc(), *id))
         })
         .collect();
+    let mut protected = Table::default();
     for (prefix, id) in routes.forward {
         if authorized.contains(&(prefix, id)) {
+            if prefix.prefix_len() != 0 {
+                protected.insert(prefix, true);
+            }
             outbound.insert(prefix, RouteAction::Wireguard(id));
             sources.insert(prefix, id);
         }
     }
     for prefix in routes.block {
+        protected.insert(prefix, true);
         outbound.insert(prefix, RouteAction::Drop);
     }
+    dp.flows = policy.flow_policy().map(|policy| ts_dataplane::FlowHooks {
+        policy,
+        protected,
+        defaults: authorized
+            .into_iter()
+            .filter(|(net, _)| net.prefix_len() == 0)
+            .map(|(net, id)| (id, net.addr().is_ipv6()))
+            .collect(),
+    });
     dp.or_out.swap(outbound);
     dp.src_filter_in = Arc::new(sources);
 }

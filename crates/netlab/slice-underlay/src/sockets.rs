@@ -9,7 +9,7 @@ use std::{
 };
 use tokio::{
     io::{AsyncRead, AsyncWrite, ReadBuf},
-    net::{TcpSocket, TcpStream, UdpSocket},
+    net::{TcpSocket, UdpSocket},
 };
 use tokio_stream::{Stream, wrappers::WatchStream};
 
@@ -40,8 +40,21 @@ pub trait ProtectHook: Send + Sync {
     fn protect(&self, socket: SocketHandle<'_>, kind: SocketKind, epoch: u64) -> bool;
 }
 
+/// An embedding application's already protected control transport.
+pub trait ControlStream: AsyncRead + AsyncWrite + Unpin + Send {}
+impl<T: AsyncRead + AsyncWrite + Unpin + Send> ControlStream for T {}
+
+/// A single host dial operation. Errors are terminal for this attempt.
+pub type ControlDial<'a> =
+    Pin<Box<dyn Future<Output = io::Result<Box<dyn ControlStream>>> + Send + 'a>>;
+
 /// Host DNS resolution on the underlying network.
 pub trait Resolver: Send + Sync {
+    /// Override only control-plane TCP, including key discovery and planned dials.
+    fn dial_control<'a>(&'a self, _host: &'a str, _port: u16) -> Option<ControlDial<'a>> {
+        None
+    }
+
     /// Resolve `host`:`port` to socket addresses.
     fn resolve<'a>(
         &'a self,
@@ -139,6 +152,20 @@ impl Underlay {
         self.addresses(host, port, self.lease()?).await
     }
 
+    /// Route all control traffic through the optional instance transport.
+    pub async fn connect_control(&self, host: &str, port: u16) -> io::Result<GuardedTcp> {
+        let epoch = self.lease()?;
+        let Some(dial) = self.0.resolver.dial_control(host, port) else {
+            return self.connect(host, port).await;
+        };
+        let stream = tokio::select! {
+            biased;
+            _ = self.invalidated(epoch) => return Err(stale()),
+            conn = dial => conn?,
+        };
+        self.guard(stream, None, epoch)
+    }
+
     /// Resolve and connect a guarded TCP stream.
     pub async fn connect(&self, host: &str, port: u16) -> io::Result<GuardedTcp> {
         let epoch = self.lease()?;
@@ -179,10 +206,21 @@ impl Underlay {
             _ = self.invalidated(epoch) => return Err(stale()),
             conn = std::future::poll_fn(|cx| self.admit(epoch, || opening.as_mut().poll(cx))?) => conn?,
         };
+        let addr = stream.peer_addr()?;
+        self.guard(Box::new(stream), Some(addr), epoch)
+    }
+
+    fn guard(
+        &self,
+        stream: Box<dyn ControlStream>,
+        peer: Option<SocketAddr>,
+        epoch: u64,
+    ) -> io::Result<GuardedTcp> {
         let reads = WatchStream::from_changes(self.subscribe());
         let writes = WatchStream::from_changes(self.subscribe());
         self.admit(epoch, || GuardedTcp {
             stream,
+            peer,
             epoch,
             network: self.clone(),
             reads,
@@ -230,25 +268,32 @@ impl Underlay {
 }
 
 /// Keep invalidation active in HTTP/TLS drivers, including split read/write tasks.
-#[derive(Debug)]
 pub struct GuardedTcp {
-    stream: TcpStream,
+    stream: Box<dyn ControlStream>,
+    peer: Option<SocketAddr>,
     network: Underlay,
     epoch: u64,
     reads: WatchStream<NetworkState>,
     writes: WatchStream<NetworkState>,
 }
 
+impl std::fmt::Debug for GuardedTcp {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("GuardedTcp")
+            .field("epoch", &self.epoch)
+            .finish_non_exhaustive()
+    }
+}
 impl GuardedTcp {
     /// Peer address of the guarded stream.
     pub fn peer_addr(&self) -> io::Result<SocketAddr> {
-        self.stream.peer_addr()
+        self.peer.ok_or_else(|| io::ErrorKind::Unsupported.into())
     }
     fn poll_io<T>(
         &mut self,
         cx: &mut Context<'_>,
         write: bool,
-        f: impl FnOnce(Pin<&mut TcpStream>, &mut Context<'_>) -> Poll<io::Result<T>>,
+        f: impl FnOnce(Pin<&mut dyn ControlStream>, &mut Context<'_>) -> Poll<io::Result<T>>,
     ) -> Poll<io::Result<T>> {
         let signal = if write {
             &mut self.writes
@@ -259,7 +304,7 @@ impl GuardedTcp {
             return Poll::Ready(Err(stale()));
         }
         self.network
-            .admit(self.epoch, || f(Pin::new(&mut self.stream), cx))?
+            .admit(self.epoch, || f(Pin::new(&mut *self.stream), cx))?
     }
 }
 impl AsyncRead for GuardedTcp {
@@ -333,5 +378,66 @@ impl GuardedUdp {
                 result => return result,
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod control_tests {
+    use super::*;
+    use crate::NetworkEvent;
+    use std::sync::Arc;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    struct Host;
+    impl Resolver for Host {
+        fn resolve<'a>(
+            &'a self,
+            _: &'a str,
+            _: u64,
+        ) -> Pin<Box<dyn Future<Output = io::Result<Vec<IpAddr>>> + Send + 'a>> {
+            panic!("control must never fall back to DNS")
+        }
+        fn dial_control<'a>(&'a self, host: &'a str, port: u16) -> Option<ControlDial<'a>> {
+            Some(Box::pin(async move {
+                assert_eq!(port, 443);
+                if host != "control.invalid" {
+                    return Err(io::ErrorKind::ConnectionRefused.into());
+                }
+                let (one, mut other) = tokio::io::duplex(32);
+                tokio::spawn(async move {
+                    let mut data = [0; 3];
+                    other.read_exact(&mut data).await.unwrap();
+                    other.write_all(&data).await.unwrap();
+                    std::future::pending::<()>().await;
+                });
+                Ok(Box::new(one) as Box<dyn ControlStream>)
+            }))
+        }
+    }
+    #[tokio::test]
+    async fn control_stream_is_exclusive_and_bound_to_generation() {
+        let net = Underlay::new(Arc::new(Platform), Arc::new(Host));
+        net.publish(1, NetworkEvent::Up).unwrap();
+        assert_eq!(
+            net.connect_control("missing.invalid", 443)
+                .await
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::ConnectionRefused
+        );
+        let mut stream = net.connect_control("control.invalid", 443).await.unwrap();
+        stream.write_all(b"abc").await.unwrap();
+        let mut buf = [0; 3];
+        stream.read_exact(&mut buf).await.unwrap();
+        assert_eq!(&buf, b"abc");
+        net.publish(2, NetworkEvent::Down).unwrap();
+        net.publish(3, NetworkEvent::Up).unwrap();
+        assert_eq!(
+            stream.read(&mut buf).await.unwrap_err().kind(),
+            io::ErrorKind::NetworkDown
+        );
+        assert_eq!(
+            stream.write(b"x").await.unwrap_err().kind(),
+            io::ErrorKind::NetworkDown
+        );
     }
 }

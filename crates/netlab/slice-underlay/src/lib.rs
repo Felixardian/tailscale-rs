@@ -3,7 +3,10 @@
 pub mod portmap;
 mod sockets;
 pub use portmap::{PortmapAction, PortmapEvent, PortmapState, Protocol};
-pub use sockets::{GuardedTcp, GuardedUdp, ProtectHook, Resolver, SocketHandle, SocketKind};
+pub use sockets::{
+    ControlDial, ControlStream, GuardedTcp, GuardedUdp, ProtectHook, Resolver, SocketHandle,
+    SocketKind,
+};
 use std::{
     io,
     sync::{Arc, Mutex},

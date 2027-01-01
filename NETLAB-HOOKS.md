@@ -57,3 +57,12 @@ vendored build that passed the batch-134 live check.
 3. `cargo check -p slice-underlay -p ts_runtime -p ts_control -p ts_derp
    -p ts_netcheck -p ts_dataplane -p tailscale` and the fork crate tests.
 4. Bump the rev pin in netlab-core, delete nothing there until CI is green.
+
+6. **Control and flow hooks**. An instance may supply a guarded control
+   stream, including the key fetch. A registered connection exposes only
+   TXT writes. The embedding kernel owns DNS authorization, ACME and all
+   certificate keys. A caller may bind a TCP source before connect and
+   nominate a peer for an individual packet. Both directions require an
+   approved default for that address family. More specific routes, blocks
+   and inbound packet filters remain authoritative. Traffic observations
+   count unpadded outbound and authenticated, accepted inbound IP bytes.

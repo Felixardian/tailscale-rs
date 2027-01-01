@@ -220,7 +220,7 @@ async fn connect_h1(
     let port = url
         .port_or_known_default()
         .ok_or(ConnectionError::Internal(InternalErrorKind::Url))?;
-    let tcp = network.connect(host, port).await.map_err(|e| {
+    let tcp = network.connect_control(host, port).await.map_err(|e| {
         if e.kind() == std::io::ErrorKind::PermissionDenied {
             ConnectionError::Internal(InternalErrorKind::Protect)
         } else {

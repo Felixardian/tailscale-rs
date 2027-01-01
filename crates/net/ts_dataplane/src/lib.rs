@@ -34,8 +34,62 @@ pub enum Subsystem {
     PeerGc,
 }
 
+/// Per-packet preference, restricted to control-approved default routes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FlowRoute {
+    /// Retain the ordinary routing and source tables.
+    Normal,
+    /// Require this peer in both directions.
+    Via(PeerId),
+    /// Never fall through to a different peer.
+    Drop,
+}
+
+/// Instance-specific routing selection. Must not block on I/O.
+pub trait FlowPolicy: Send + Sync {
+    /// Select the required route for a packet in the given direction.
+    fn select(&self, packet: &[u8], inbound: bool) -> FlowRoute;
+    /// Account outbound overlay bytes or authenticated, filtered inbound bytes.
+    fn account(&self, peer: PeerId, inbound: bool, bytes: usize);
+}
+
+/// Policy and authorization from the same installed peer map.
+pub struct FlowHooks {
+    /// Application policy.
+    pub policy: Arc<dyn FlowPolicy>,
+    /// Approved (peer, IPv6) default routes.
+    pub defaults: std::collections::HashSet<(PeerId, bool)>,
+    /// Specific routes and exclusions cannot be redirected.
+    pub protected: ts_bart::Table<bool>,
+}
+
+impl FlowHooks {
+    /// Check the selected peer against the installed map.
+    pub fn route(&self, packet: &PacketMut, inbound: bool) -> FlowRoute {
+        let remote = if inbound {
+            packet.get_src_addr()
+        } else {
+            packet.get_dst_addr()
+        };
+        let Some(ip) = remote else {
+            return FlowRoute::Drop;
+        };
+        match self.policy.select(packet.as_ref(), inbound) {
+            FlowRoute::Via(id)
+                if self.protected.lookup(ip).is_some()
+                    || !self.defaults.contains(&(id, ip.is_ipv6())) =>
+            {
+                FlowRoute::Drop
+            }
+            action => action,
+        }
+    }
+}
+
 /// Transforms packets to make tailscale happen.
 pub struct DataPlane {
+    /// Optional selection hooks for this map only.
+    pub flows: Option<FlowHooks>,
     /// Wireguard encryption/decryption.
     pub wireguard: Endpoint,
 
@@ -71,6 +125,7 @@ impl DataPlane {
     /// Creates a new data plane for a wireguard node key.
     pub fn new(my_key: NodeKeyPair) -> Self {
         DataPlane {
+            flows: None,
             wireguard: Endpoint::new(my_key),
             or_out: Default::default(),
             ur_out: Default::default(),
@@ -113,10 +168,31 @@ impl DataPlane {
     /// Processes packets originating from the local device.
     #[tracing::instrument(skip_all, fields(n_packets = packets.len()))]
     pub fn process_outbound(&mut self, packets: Vec<PacketMut>) -> OutboundResult {
+        let mut selected = HashMap::<PeerId, Vec<PacketMut>>::new();
+        let normal = packets.into_iter().filter_map(|p| {
+            match self.flows.as_ref().map(|h| h.route(&p, false)) {
+                Some(FlowRoute::Via(id)) => {
+                    selected.entry(id).or_default().push(p);
+                    None
+                }
+                Some(FlowRoute::Drop) => None,
+                _ => Some(p),
+            }
+        });
         let overlay_router::outbound::Result {
-            to_wireguard,
+            mut to_wireguard,
             loopback,
-        } = self.or_out.route(packets);
+        } = self.or_out.route(normal);
+        for (id, batch) in selected {
+            to_wireguard.entry(id).or_default().extend(batch);
+        }
+        if let Some(hooks) = &self.flows {
+            for (&id, batch) in &to_wireguard {
+                hooks
+                    .policy
+                    .account(id, false, batch.iter().map(|p| p.len()).sum());
+            }
+        }
 
         let now = Instant::now();
 
@@ -181,7 +257,7 @@ impl DataPlane {
                     }
                 },
             )
-            .map(|(peer_id, mut packets)| -> Vec<PacketMut> {
+            .map(|(peer_id, mut packets)| {
                 let _span = tracing::trace_span!(
                     "src_filter_inbound",
                     peer_id = ?peer_id,
@@ -194,6 +270,13 @@ impl DataPlane {
                         tracing::trace!("does not look like ip packet");
                         return false;
                     };
+                    if let Some(hooks) = &self.flows {
+                        match hooks.route(packet, true) {
+                            FlowRoute::Via(id) => return id == PeerId(peer_id.0),
+                            FlowRoute::Drop => return false,
+                            FlowRoute::Normal => {}
+                        }
+                    }
                     let verdict = if let Some(allowed_peer) = self.src_filter_in.lookup(src) {
                         *allowed_peer == PeerId(peer_id.0)
                     } else {
@@ -204,9 +287,9 @@ impl DataPlane {
                     verdict
                 });
 
-                packets
+                (PeerId(peer_id.0), packets)
             })
-            .map(|mut v| {
+            .map(|(id, mut v)| {
                 let _span =
                     tracing::trace_span!("packet_filter_inbound", n_packet = v.len()).entered();
 
@@ -258,6 +341,13 @@ impl DataPlane {
                     verdict
                 });
 
+                if let Some(hooks) = &self.flows
+                    && !v.is_empty()
+                {
+                    hooks
+                        .policy
+                        .account(id, true, v.iter().map(|p| p.len()).sum());
+                }
                 v
             });
 
