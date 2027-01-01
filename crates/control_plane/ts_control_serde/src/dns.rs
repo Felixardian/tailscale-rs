@@ -198,8 +198,8 @@ pub enum Record<'a> {
         name: &'a str,
         /// The type of the record.
         ty: &'a str,
-        /// The IP address in string form.
-        value: &'a str,
+        /// The unmodified record data, including escaped JSON text.
+        value: alloc::borrow::Cow<'a, str>,
     },
 }
 
@@ -215,7 +215,8 @@ impl<'a, 'de: 'a> serde::Deserialize<'de> for Record<'a> {
         struct GenericRecord<'a> {
             #[serde(borrow)]
             name: &'a str,
-            value: &'a str,
+            #[serde(borrow)]
+            value: alloc::borrow::Cow<'a, str>,
             #[serde(rename = "Type")]
             ty: &'a str,
         }

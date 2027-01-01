@@ -92,6 +92,10 @@ pub struct DnsView {
     pub resolvers: Vec<String>,
     /// Longest suffix first. Empty lists select local resolution.
     pub routes: Vec<(String, Vec<String>)>,
+    /// Bootstrap IPs by route (None for defaults) and position in the resolver list.
+    pub bootstrap: BTreeMap<(Option<String>, usize), Vec<std::net::IpAddr>>,
+    /// Opaque non-address records in control order (owner, type, data).
+    pub records: Vec<(String, String, String)>,
     /// Additional address records.
     pub extra: Vec<(String, std::net::IpAddr)>,
 }
@@ -99,40 +103,50 @@ pub struct DnsView {
 impl From<ts_control_serde::DnsConfig<'_>> for DnsView {
     fn from(config: ts_control_serde::DnsConfig<'_>) -> Self {
         use ts_control_serde::{DnsRecord, DnsResolver, DnsResolverAddr};
-        fn list(entries: Vec<Option<DnsResolver>>) -> Vec<String> {
+        let mut bootstrap = BTreeMap::new();
+        let mut list = |route: Option<&str>, entries: Vec<Option<DnsResolver>>| {
             entries
                 .into_iter()
                 .flatten()
-                .map(|r| match r.addr {
-                    DnsResolverAddr::Plaintext(addr) => addr.to_string(),
-                    DnsResolverAddr::Https(url)
-                    | DnsResolverAddr::Tls(url)
-                    | DnsResolverAddr::HttpWireguard(url) => url,
+                .enumerate()
+                .map(|(index, r)| {
+                    if !r.bootstrap_resolution.is_empty() {
+                        bootstrap.insert((route.map(str::to_owned), index), r.bootstrap_resolution);
+                    }
+                    match r.addr {
+                        DnsResolverAddr::Plaintext(addr) => addr.to_string(),
+                        DnsResolverAddr::Https(url)
+                        | DnsResolverAddr::Tls(url)
+                        | DnsResolverAddr::HttpWireguard(url) => url,
+                    }
                 })
-                .collect()
-        }
-        let mut resolvers = list(config.resolvers);
+                .collect::<Vec<_>>()
+        };
+        let mut resolvers = list(None, config.resolvers);
         if resolvers.is_empty() {
-            resolvers = list(config.fallback_resolvers);
+            resolvers = list(None, config.fallback_resolvers);
         }
         let mut routes: Vec<_> = config
             .routes
             .into_iter()
             .map(|(suffix, r)| {
-                (
-                    suffix.trim_end_matches('.').to_ascii_lowercase(),
-                    list(r.unwrap_or_default()),
-                )
+                let suffix = suffix.trim_end_matches('.').to_ascii_lowercase();
+                let entries = list(Some(&suffix), r.unwrap_or_default());
+                (suffix, entries)
             })
             .collect();
         routes.sort_by_key(|(s, _)| std::cmp::Reverse(s.len()));
+        let mut records = Vec::new();
         let extra = config
             .extra_records
             .into_iter()
             .filter_map(|record| match record {
                 DnsRecord::A { name, value } => Some((name.to_owned(), value.into())),
                 DnsRecord::AAAA { name, value } => Some((name.to_owned(), value.into())),
-                DnsRecord::Other { .. } => None, // only A and AAAA are implemented
+                DnsRecord::Other { name, ty, value } => {
+                    records.push((name.to_owned(), ty.to_owned(), value.into_owned()));
+                    None
+                }
             })
             .collect();
         Self {
@@ -144,6 +158,8 @@ impl From<ts_control_serde::DnsConfig<'_>> for DnsView {
                 .collect(),
             resolvers,
             routes,
+            bootstrap,
+            records,
             extra,
         }
     }
@@ -363,4 +379,24 @@ pub async fn send_map_request(
     }
 
     Ok(resp.into_read())
+}
+
+#[test]
+fn dns_view_keeps_records_and_per_route_hints() {
+    let config: ts_control_serde::DnsConfig<'_> = serde_json::from_str(
+        r#"{"ExtraRecords":[{"Name":"abc.","Type":"TXT","Value":"a\"b"},
+            {"Name":"target.","Value":"192.0.2.5"},{"Name":"svc.","Type":"SRV","Value":"1 2 3 x."}],
+            "Resolvers":[{"Addr":"tls://dns.test","BootstrapResolution":["192.0.2.1"]}],
+            "Routes":{"Lab.":[null,{"Addr":"tls://dns.test","BootstrapResolution":["192.0.2.2"]}],"local.":null}}"#,
+    ).unwrap();
+    let view = DnsView::from(config);
+    assert_eq!(view.extra.len(), 1);
+    assert_eq!(view.records[0].2, "a\"b");
+    assert_eq!(view.records[1].1, "SRV");
+    assert_eq!(view.bootstrap[&(None, 0)][0].to_string(), "192.0.2.1");
+    assert_eq!(
+        view.bootstrap[&(Some("lab".into()), 0)][0].to_string(),
+        "192.0.2.2"
+    );
+    assert_eq!(view.routes[0], ("local".into(), vec![]));
 }

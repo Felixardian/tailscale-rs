@@ -66,3 +66,10 @@ vendored build that passed the batch-134 live check.
    approved default for that address family. More specific routes, blocks
    and inbound packet filters remain authoritative. Traffic observations
    count unpadded outbound and authenticated, accepted inbound IP bytes.
+
+## DNS view
+
+Keep opaque extra records and resolver bootstrap addresses through the existing
+DNS callback. A bootstrap key identifies the normalized route (or defaults)
+and the resolver's position after null entries are removed. The embedding
+application owns record interpretation, upstream selection and transports.
