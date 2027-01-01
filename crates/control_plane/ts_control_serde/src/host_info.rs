@@ -25,6 +25,7 @@ pub struct HostInfo<'a> {
     /// Logtail ID of the Tailscale backend (daemon) instance.
     pub backend_log_id: &'a str,
     /// A string indicating the operating system running on the Tailscale host.
+    #[serde(rename = "OS", alias = "Os")]
     pub os: &'a str,
     /// The version of the operating system, if available. The format is highly OS, version, and
     /// Tailscale version-specific.
@@ -115,6 +116,7 @@ pub struct HostInfo<'a> {
     pub net_info: Option<NetInfo<'a>>,
 
     /// The Tailscale node's SSH host public keys, if advertised.
+    #[serde(rename = "sshHostKeys", alias = "SshHostKeys")]
     pub ssh_host_keys: Option<Vec<&'a str>>,
 
     /// If populated, the name of the cloud provider this Tailscale node is running in, such as

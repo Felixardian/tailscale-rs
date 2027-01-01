@@ -77,7 +77,7 @@ pub struct MapRequest<'a> {
     /// Current information about this Tailscale node's host. Although it is always included in a
     /// [`MapRequest`], a control server may choose to ignore it when [`MapRequest::stream`] is
     /// `true` and [`MapRequest::version`] >= 68.
-    #[serde(borrow)]
+    #[serde(borrow, rename = "Hostinfo", alias = "HostInfo")]
     pub host_info: Option<HostInfo<'a>>,
 
     /// If non-empty, indicates a request to reattach to a previous map session after a previous
@@ -410,10 +410,9 @@ pub struct MapResponse<'a> {
     // As a special case, the map key "*" with a value of nil means to clear all
     // prior display messages before processing the other map entries.
     //DisplayMessages map[DisplayMessageID]*DisplayMessage `json:",omitempty"`
-
-    // SSHPolicy, if non-nil, updates the SSH policy for how incoming
-    // SSH connections should be handled.
-    //SSHPolicy *SSHPolicy `json:",omitempty"`
+    /// Opaque SSH policy update, interpreted only by the embedding application.
+    #[serde(borrow, rename = "SSHPolicy")]
+    pub ssh_policy: Option<&'a serde_json::value::RawValue>,
 
     // --------------------------------------------------------------------------------------------
     /// The current timestamp according to the control server; otherwise, `None`.
@@ -546,5 +545,27 @@ mod test {
 
         let serialized = serde_json::to_string_pretty(&req).unwrap();
         std::println!("{serialized}");
+    }
+}
+
+#[cfg(test)]
+mod service_wire {
+    use super::{MapRequest, MapResponse};
+
+    #[test]
+    fn control_service_metadata() {
+        let map: MapResponse<'_> = serde_json::from_str(
+            r#"{"Node":{"Hostinfo":{"OS":"linux","sshHostKeys":["test"],"Services":[{"Proto":"peerapi4","Port":1234}]}},"SSHPolicy":{"rules":[]}}"#,
+        )
+        .unwrap();
+        assert_eq!(map.ssh_policy.unwrap().get(), r#"{"rules":[]}"#);
+        let req = MapRequest {
+            host_info: Some(map.node.unwrap().host_info),
+            ..MapRequest::default()
+        };
+        let wire = serde_json::to_value(&req).unwrap();
+        assert_eq!(wire["Hostinfo"]["OS"], "linux");
+        assert_eq!(wire["Hostinfo"]["sshHostKeys"][0], "test");
+        assert_eq!(wire["Hostinfo"]["Services"][0]["Port"], 1234);
     }
 }

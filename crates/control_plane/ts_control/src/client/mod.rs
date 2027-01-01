@@ -17,7 +17,7 @@ pub use connect::{
     fetch_control_key_with_underlay, read_challenge_packet, upgrade_ts2021,
 };
 pub use map_stream::{
-    DnsView, FilterUpdate, PeerUpdate, StateUpdate, map_stream, send_map_request,
+    DnsView, FilterUpdate, PeerUpdate, StateUpdate, map_stream, map_stream_with, send_map_request,
 };
 pub use ping::handle_ping;
 pub use register::{RegistrationError, register};

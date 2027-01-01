@@ -11,7 +11,7 @@ use kameo::{
 };
 use ts_control::{
     ControlDialer, DialPlan, Endpoint, Error as ControlError, Node, RegistrationError, StateUpdate,
-    client::{HttpConn, handle_ping, map_stream, send_map_request},
+    client::{HttpConn, handle_ping, map_stream_with, send_map_request},
 };
 
 use crate::{
@@ -329,6 +329,9 @@ impl ControlRunner {
         host_info.app = &client_name;
         host_info.ipn_version = ts_control::PKG_VERSION;
 
+        if let Some(policy) = &self.params.env.policy {
+            policy.host_info(host_info);
+        }
         f(request).await
     }
 
@@ -429,7 +432,18 @@ impl Message<RegisterResult> for ControlRunner {
             }
         };
 
-        let stream = map_stream(reader).map(Arc::new);
+        // Streaming polls are read-only on current control versions. Publish
+        // instance metadata even if no endpoint/DERP change follows startup.
+        if self.params.env.policy.is_some() {
+            self.update_map_request().await;
+        }
+        let policy = self.params.env.policy.clone();
+        let stream = map_stream_with(reader, move |frame, first| {
+            if let Some(policy) = &policy {
+                policy.observe_map(frame, first);
+            }
+        })
+        .map(Arc::new);
 
         ctx.actor_ref().attach_stream(stream.boxed(), (), ());
     }

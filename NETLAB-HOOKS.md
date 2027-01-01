@@ -37,6 +37,12 @@ previously lived in netlab-core `experiments/tailscale-slice/forks/`
 `endpoint.patch`, in that order), so behaviour is identical to the
 vendored build that passed the batch-134 live check.
 
+4. **Host metadata and control frames**: optional per-device
+   `NodePolicy::host_info` and `observe_map` callbacks. The latter borrows
+   parsed frames with an opaque SSH policy. No authorization, file I/O or
+   session handling belongs here. Keep the wire spellings `OS`, `sshHostKeys`
+   and accept services with omitted descriptions.
+
 ## Rebase procedure (new upstream release)
 
 1. `git rebase v<new> netlab-hooks` (or cherry-pick the hook commits).

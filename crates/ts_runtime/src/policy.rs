@@ -23,6 +23,10 @@ pub struct Routes {
 
 /// Implementations must not block on I/O or call back into the runtime.
 pub trait NodePolicy: Debug + Send + Sync {
+    /// Fill per-device host metadata on each outgoing map request.
+    fn host_info<'a>(&'a self, _info: &mut ts_control::HostInfo<'a>) {}
+    /// Borrow one incoming control frame, without retaining its transport buffer.
+    fn observe_map(&self, _frame: &ts_control::MapResponse<'_>, _first: bool) {}
     /// Optional native endpoint hooks. Unmodified SDK clients use the defaults.
     fn listen_port(&self) -> u16 {
         0

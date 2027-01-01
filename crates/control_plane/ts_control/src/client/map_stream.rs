@@ -175,7 +175,17 @@ pub struct StateUpdate {
 
 /// Read a stream of netmap responses from `reader`, converting them into `StateUpdate`s.
 pub fn map_stream(reader: impl AsyncRead + Unpin) -> impl Stream<Item = StateUpdate> {
-    futures_util::stream::unfold(reader, async |mut reader| {
+    map_stream_with(reader, |_, _| {})
+}
+
+/// Observe validated frames before projecting them onto SDK state. The first
+/// frame of each stream starts a fresh view, even if it omits optional fields.
+pub fn map_stream_with(
+    reader: impl AsyncRead + Unpin,
+    observe: impl Fn(&MapResponse<'_>, bool),
+) -> impl Stream<Item = StateUpdate> {
+    let state = (reader, observe, true);
+    futures_util::stream::unfold(state, async |(mut reader, observe, first)| {
         let msg_len = reader
             .read_u32_le()
             .await
@@ -203,6 +213,7 @@ pub fn map_stream(reader: impl AsyncRead + Unpin) -> impl Stream<Item = StateUpd
 
         tracing::trace!(?msg_len, "received netmap update");
 
+        observe(&map_response, first);
         let packetfilter = packet_filter(&map_response);
 
         fn nonempty<T>(x: &Option<Vec<T>>) -> bool {
@@ -288,7 +299,7 @@ pub fn map_stream(reader: impl AsyncRead + Unpin) -> impl Stream<Item = StateUpd
                 }),
                 dial_plan: map_response.control_dial_plan.map(Into::into),
             },
-            reader,
+            (reader, observe, false),
         ))
     })
 }
