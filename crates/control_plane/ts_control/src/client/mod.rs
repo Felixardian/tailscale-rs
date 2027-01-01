@@ -20,7 +20,7 @@ pub use map_stream::{
     DnsView, FilterUpdate, PeerUpdate, StateUpdate, map_stream, map_stream_with, send_map_request,
 };
 pub use ping::handle_ping;
-pub use register::{RegistrationError, register};
+pub use register::{RegistrationError, register, register_with_host};
 
 /// Type of the underlying http2 connection to the control server.
 pub type HttpConn = Http2<BytesBody>;

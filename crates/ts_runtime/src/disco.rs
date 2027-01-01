@@ -11,6 +11,21 @@ use zerocopy::{Immutable, IntoBytes, KnownLayout, TryFromBytes};
 
 use crate::{dataplane::IncomingDiscoMsg, env::Env};
 
+// Opaque payloads. Only the message type and Disco envelope live here.
+#[derive(Immutable, zerocopy::FromBytes, IntoBytes, KnownLayout)]
+#[repr(C)]
+struct AllocationRequest([u8]);
+impl ts_disco_protocol::Message for AllocationRequest {
+    const TYPE: MessageType = MessageType::AllocateUdpRelayEndpointsRequest;
+}
+
+#[derive(Immutable, zerocopy::FromBytes, IntoBytes, KnownLayout)]
+#[repr(C)]
+struct AllocationResponse([u8]);
+impl ts_disco_protocol::Message for AllocationResponse {
+    const TYPE: MessageType = MessageType::AllocateUdpRelayEndpointsResponse;
+}
+
 pub struct Disco {
     env: Env,
 }
@@ -135,6 +150,35 @@ impl Message<IncomingDiscoMsg> for Disco {
             Some(MessageType::Pong) => {
                 // ignore, handled by path discovery
             }
+            Some(MessageType::AllocateUdpRelayEndpointsRequest) => {
+                let Some(request) = pkt.as_msg::<AllocationRequest>() else {
+                    return;
+                };
+                let sender = pkt.sender_pubkey();
+                let Some(body) = self.env.policy.as_ref().and_then(|policy| {
+                    policy.allocate_relay(sender.to_x25519_dalek().to_bytes(), &request.0)
+                }) else {
+                    return;
+                };
+                let Ok(buf) = Self::mk_pkt::<AllocationResponse>(
+                    body.len(),
+                    &self.env.keys.disco_keys,
+                    sender,
+                    |response| response.0.copy_from_slice(&body),
+                ) else {
+                    return;
+                };
+                if let Err(e) = self
+                    .env
+                    .publish_noretain(SendDisco {
+                        buf,
+                        ep: msg.sender,
+                    })
+                    .await
+                {
+                    tracing::error!(error = %e, "publishing disco response");
+                }
+            }
             Some(_ty) => {
                 tracing::trace!("unhandled disco type");
             }
@@ -168,5 +212,35 @@ impl Disco {
         resp.encrypt_in_place(&disco_keys.private, rcpt_key, rand::random())?;
 
         Ok(buf.freeze())
+    }
+}
+
+#[cfg(test)]
+mod allocation_tests {
+    use super::*;
+
+    #[test]
+    fn disco_request_and_reply_use_separate_envelopes() {
+        let a = DiscoKeyPair::random();
+        let b = DiscoKeyPair::random();
+        let mut req = Disco::mk_pkt::<AllocationRequest>(68, &a, &b.public, |m| m.0.fill(7))
+            .unwrap()
+            .to_vec();
+        let pkt = ts_disco_protocol::Packet::from_encrypted_bytes_mut(&mut req)
+            .unwrap()
+            .decrypt_in_place(&b.private)
+            .unwrap();
+        assert_eq!(pkt.sender_pubkey(), &a.public);
+        assert_eq!(&pkt.as_msg::<AllocationRequest>().unwrap().0, &[7; 68]);
+        assert!(pkt.as_msg::<AllocationResponse>().is_none());
+        let mut res = Disco::mk_pkt::<AllocationResponse>(146, &b, &a.public, |m| m.0.fill(3))
+            .unwrap()
+            .to_vec();
+        let pkt = ts_disco_protocol::Packet::from_encrypted_bytes_mut(&mut res)
+            .unwrap()
+            .decrypt_in_place(&a.private)
+            .unwrap();
+        assert_eq!(pkt.sender_pubkey(), &b.public);
+        assert_eq!(&pkt.as_msg::<AllocationResponse>().unwrap().0, &[3; 146]);
     }
 }

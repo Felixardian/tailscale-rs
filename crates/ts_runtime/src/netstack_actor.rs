@@ -43,6 +43,8 @@ impl kameo::Actor for NetstackActor {
             },
         ) = netstack::piped(config);
         let channel = netstack.command_channel();
+        let policy = env.policy.clone();
+        let output = crate::policy::OverlayOutput(id, netstack_up.downgrade());
 
         Task::spawn_link(&slf, async move {
             netstack.run_tokio().await;
@@ -69,6 +71,12 @@ impl kameo::Actor for NetstackActor {
             while let Some(bufs) = netstack_down.recv().await {
                 for buf in bufs {
                     let buf: PacketMut = buf;
+                    if policy
+                        .as_ref()
+                        .is_some_and(|p| p.intercept(buf.as_ref(), &output))
+                    {
+                        continue;
+                    }
                     netstack_down_tx.send_async(buf.as_ref()).await;
                 }
             }

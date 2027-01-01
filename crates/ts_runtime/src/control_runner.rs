@@ -74,6 +74,19 @@ impl RegState {
     }
 }
 
+// The registration future can outlive the callback. Only take owned fields.
+fn registration_info(env: &Env) -> ts_control::HostInfo<'static> {
+    let mut host = ts_control::HostInfo::default();
+    if let Some(policy) = &env.policy {
+        policy.host_info(&mut host);
+    }
+    ts_control::HostInfo {
+        routable_ips: host.routable_ips,
+        peer_relay: host.peer_relay,
+        ..Default::default()
+    }
+}
+
 /// Control runner args.
 #[derive(Clone)]
 pub struct Params {
@@ -134,13 +147,15 @@ impl kameo::Actor for ControlRunner {
                     let mut followup = None;
 
                     loop {
-                        let result = ts_control::register(
+                        let host = registration_info(&params.env);
+                        let result = ts_control::register_with_host(
                             &params.config,
                             &params.config.server_url,
                             params.auth_key.as_deref(),
                             followup,
                             &params.env.keys,
                             &client,
+                            host,
                         )
                         .await;
 

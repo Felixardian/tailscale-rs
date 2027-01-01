@@ -23,7 +23,7 @@ use std::fmt;
 
 pub use client::{
     DnsView, FilterUpdate, PeerUpdate, RegistrationError, StateUpdate, connect,
-    connect_with_underlay, register,
+    connect_with_underlay, register, register_with_host,
 };
 #[doc(inline)]
 pub use config::{Config, DEFAULT_CONTROL_SERVER};

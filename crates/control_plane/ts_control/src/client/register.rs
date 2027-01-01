@@ -124,6 +124,29 @@ pub async fn register(
     node_keystate: &ts_keys::NodeState,
     http2_conn: &Http2<BytesBody>,
 ) -> Result<(), RegistrationError> {
+    register_with_host(
+        config,
+        control_url,
+        auth_key,
+        followup,
+        node_keystate,
+        http2_conn,
+        HostInfo::default(),
+    )
+    .await
+}
+
+/// Register with device-specific metadata, retaining the standard SDK identity fields.
+#[tracing::instrument(skip_all)]
+pub async fn register_with_host(
+    config: &crate::Config,
+    control_url: &Url,
+    auth_key: Option<&str>,
+    followup: Option<Url>,
+    node_keystate: &ts_keys::NodeState,
+    http2_conn: &Http2<BytesBody>,
+    host: HostInfo<'static>,
+) -> Result<(), RegistrationError> {
     let node_public_key = node_keystate.node_keys.public;
     let network_lock_public_key = node_keystate.network_lock_keys.public;
 
@@ -134,7 +157,7 @@ pub async fn register(
             hostname: config.hostname.as_deref(),
             app: &config.format_client_name(),
             ipn_version: crate::PKG_VERSION,
-            ..Default::default()
+            ..host
         },
         nl_key: Some(network_lock_public_key),
         auth: auth_key.map(RegisterAuth::from),
@@ -152,7 +175,6 @@ pub async fn register(
     let register_url = control_url.join("machine/register")?;
     tracing::trace!(
         url = %register_url.as_str(),
-        %body,
         "sending registration request"
     );
 

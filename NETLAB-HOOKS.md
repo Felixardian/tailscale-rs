@@ -43,6 +43,12 @@ vendored build that passed the batch-134 live check.
    session handling belongs here. Keep the wire spellings `OS`, `sshHostKeys`
    and accept services with omitted descriptions.
 
+5. **Overlay and peer relay**: preserve the wire names `RoutableIPs` and
+   `PeerRelay`. Offer filtered overlay packets to an optional consumer with
+   a weak return handle. Hand authenticated Disco allocation bodies to the
+   device policy and encrypt its replies. All route admission, forwarding,
+   sockets, grants, bindings, leases and listener state stay in netlab-core.
+
 ## Rebase procedure (new upstream release)
 
 1. `git rebase v<new> netlab-hooks` (or cherry-pick the hook commits).

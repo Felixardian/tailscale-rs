@@ -101,7 +101,10 @@ pub struct HostInfo<'a> {
     pub go_version: &'a str,
 
     /// The set of IP ranges this Tailscale node can route.
+    #[serde(rename = "RoutableIPs", alias = "RoutableIps")]
     pub routable_ips: Option<Vec<ipnet::IpNet>>,
+    /// This node offers the peer relay service.
+    pub peer_relay: bool,
     /// The set of ACL tags this Tailscale node wants to claim.
     pub request_tags: Option<Vec<&'a str>>,
     /// MAC address(es) to send Wake-on-LAN packets to wake this node. Each address is formatted as

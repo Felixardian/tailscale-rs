@@ -21,12 +21,39 @@ pub struct Routes {
     pub block: Vec<IpNet>,
 }
 
+/// Return path through this device's normal overlay router and WireGuard peers.
+/// A retained handle never keeps the data plane alive.
+#[derive(Clone)]
+pub struct OverlayOutput(
+    pub(crate) ts_transport::OverlayTransportId,
+    pub(crate) tokio::sync::mpsc::WeakUnboundedSender<ts_dataplane::async_tokio::FromOverlay>,
+);
+
+impl OverlayOutput {
+    /// Queue a complete IP packet. Returns false after shutdown.
+    pub fn send(&self, packet: Vec<u8>) -> bool {
+        self.1
+            .upgrade()
+            .is_some_and(|tx| tx.send((self.0, vec![packet.into()])).is_ok())
+    }
+}
+
 /// Implementations must not block on I/O or call back into the runtime.
 pub trait NodePolicy: Debug + Send + Sync {
     /// Fill per-device host metadata on each outgoing map request.
     fn host_info<'a>(&'a self, _info: &mut ts_control::HostInfo<'a>) {}
     /// Borrow one incoming control frame, without retaining its transport buffer.
     fn observe_map(&self, _frame: &ts_control::MapResponse<'_>, _first: bool) {}
+    /// Offer an authenticated, filtered packet before the built-in stack.
+    /// Returning true consumes it. Never called on raw underlay traffic.
+    fn intercept(&self, _packet: &[u8], _output: &OverlayOutput) -> bool {
+        false
+    }
+    /// An authenticated Disco allocation request body. Return the response
+    /// body, if authorized. The SDK owns encryption and the return path.
+    fn allocate_relay(&self, _sender: [u8; 32], _body: &[u8]) -> Option<Vec<u8>> {
+        None
+    }
     /// Optional native endpoint hooks. Unmodified SDK clients use the defaults.
     fn listen_port(&self) -> u16 {
         0
