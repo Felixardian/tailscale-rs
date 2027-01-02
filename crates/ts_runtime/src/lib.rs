@@ -119,7 +119,11 @@ impl kameo::Actor for Runtime {
         if (!env.network.managed() || (env.policy.is_some() && !cfg!(target_os = "android")))
             && let Some(mon) = ts_netmon::platform_mon()
         {
-            netmon::NetmonActor::supervise(&slf, (env.clone(), Arc::new(mon)))
+            let host_events = netmon::allow_host_events(
+                env.network.managed() && env.policy.is_some(),
+                &config.control_config,
+            );
+            netmon::NetmonActor::supervise(&slf, (env.clone(), Arc::new(mon), host_events))
                 .spawn()
                 .await;
         }

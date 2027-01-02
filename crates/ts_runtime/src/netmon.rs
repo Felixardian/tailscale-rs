@@ -135,24 +135,51 @@ impl State {
     }
 }
 
+// Managed endpoints already receive network events from their host. A
+// sandboxed Mac may lack permission to observe the routing socket as well.
+pub(super) fn allow_host_events(managed: bool, control: &ts_control::Config) -> bool {
+    let url = &control.server_url;
+    cfg!(target_os = "macos")
+        && managed
+        && url.scheme() == "http"
+        && url.host_str().is_some_and(|host| {
+            matches!(host, "localhost" | "[::1]")
+                || host
+                    .parse::<std::net::Ipv4Addr>()
+                    .is_ok_and(|ip| ip.is_loopback())
+        })
+}
+
+fn optional_monitor<T>(result: io::Result<T>, host_events: bool) -> io::Result<Option<T>> {
+    match result {
+        Err(error) if host_events && error.kind() == io::ErrorKind::PermissionDenied => {
+            tracing::warn!("system route monitor unavailable; using managed network events");
+            Ok(None)
+        }
+        other => other.map(Some),
+    }
+}
+
 impl Actor for NetmonActor {
-    type Args = (Env, Arc<dyn Netmon>);
+    type Args = (Env, Arc<dyn Netmon>, bool);
     type Error = io::Error;
 
-    async fn on_start((env, mon): Self::Args, slf: ActorRef<Self>) -> Result<Self, Self::Error> {
+    async fn on_start(
+        (env, mon, host_events): Self::Args,
+        slf: ActorRef<Self>,
+    ) -> Result<Self, Self::Error> {
         let id = Id::new(mon.ty());
 
-        slf.attach_stream(
-            {
-                use tokio_stream::StreamExt;
-
-                mon.with_default_route_events()?
+        if let Some(events) = optional_monitor(mon.with_default_route_events(), host_events)? {
+            use tokio_stream::StreamExt;
+            slf.attach_stream(
+                events
                     .chunks_timeout(256, Duration::from_millis(100))
-                    .boxed()
-            },
-            (),
-            (),
-        );
+                    .boxed(),
+                (),
+                (),
+            );
+        }
 
         env.register(Some(mon.ty().as_ref().to_smolstr()), &slf)
             .await
@@ -353,5 +380,51 @@ impl NetmonActor {
         } else {
             (*addr, addr.prefix_len())
         }
+    }
+}
+
+#[cfg(test)]
+mod managed_monitor_tests {
+    use super::*;
+    use std::io::ErrorKind;
+
+    #[test]
+    fn only_local_managed_http_on_macos_can_use_host_events() {
+        for (url, local) in [
+            ("http://localhost:80/", true),
+            ("http://127.0.0.1/", true),
+            ("http://[::1]/", true),
+            ("https://localhost/", false),
+            ("https://127.0.0.1/", false),
+            ("http://localhost.example/", false),
+            ("http://192.0.2.1/", false),
+        ] {
+            let config = ts_control::Config {
+                server_url: url.parse().unwrap(),
+                ..Default::default()
+            };
+            assert!(!allow_host_events(false, &config));
+            assert_eq!(
+                allow_host_events(true, &config),
+                local && cfg!(target_os = "macos")
+            );
+        }
+    }
+
+    #[test]
+    fn only_route_listener_permission_errors_are_optional() {
+        let denied = || Err::<(), _>(io::Error::from(ErrorKind::PermissionDenied));
+        assert!(optional_monitor(denied(), true).unwrap().is_none());
+        assert_eq!(
+            optional_monitor(denied(), false).unwrap_err().kind(),
+            ErrorKind::PermissionDenied
+        );
+        assert_eq!(
+            optional_monitor::<()>(Err(ErrorKind::Other.into()), true)
+                .unwrap_err()
+                .kind(),
+            ErrorKind::Other
+        );
+        assert_eq!(optional_monitor(Ok(1), true).unwrap(), Some(1));
     }
 }

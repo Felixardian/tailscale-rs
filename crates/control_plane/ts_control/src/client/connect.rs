@@ -220,7 +220,24 @@ async fn connect_h1(
     let port = url
         .port_or_known_default()
         .ok_or(ConnectionError::Internal(InternalErrorKind::Url))?;
-    let tcp = network.connect_control(host, port).await.map_err(|e| {
+    // Pin localhost to loopback before consulting any host DNS rewrite.
+    // Preserve the original authority for HTTP and leave TLS resolution alone.
+    let tcp = if url.scheme() == "http" && host == "localhost" {
+        match network.connect_control("127.0.0.1", port).await {
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    std::io::ErrorKind::ConnectionRefused | std::io::ErrorKind::AddrNotAvailable
+                ) =>
+            {
+                network.connect_control("::1", port).await
+            }
+            other => other,
+        }
+    } else {
+        network.connect_control(host, port).await
+    }
+    .map_err(|e| {
         if e.kind() == std::io::ErrorKind::PermissionDenied {
             ConnectionError::Internal(InternalErrorKind::Protect)
         } else {
@@ -228,6 +245,12 @@ async fn connect_h1(
         }
     })?;
     if url.scheme() == "http" {
+        // Check the connected address before writing either HTTP request.
+        // A custom resolver or a detour is not proof of a local connection.
+        #[cfg(not(feature = "insecure-keyfetch"))]
+        if local_http(url) && !tcp.peer_addr().is_ok_and(|peer| peer.ip().is_loopback()) {
+            return Err(ConnectionError::Internal(InternalErrorKind::Protect));
+        }
         return Ok(ts_http_util::http1::connect(tcp).await?);
     }
     let name = ts_tls_util::server_name(url)
@@ -239,13 +262,22 @@ async fn connect_h1(
     Ok(ts_http_util::http1::connect(tls).await?)
 }
 
+#[cfg(not(feature = "insecure-keyfetch"))]
+fn local_http(url: &Url) -> bool {
+    url.scheme() == "http"
+        && match url.host() {
+            Some(url::Host::Domain("localhost")) => true,
+            Some(url::Host::Ipv4(ip)) => ip.is_loopback(),
+            Some(url::Host::Ipv6(ip)) => ip.is_loopback(),
+            _ => false,
+        }
+}
+
 /// Fetch the control server's [`MachinePublicKey`], which is used to encrypt the Noise connection
 /// to the control server.
 ///
-/// If the `insecure-keyfetch` feature flag is not enabled, this forces the key url scheme to HTTPS
-/// and validates the server's certificate. This is a critical, load-bearing requirement for
-/// security: if the control server key is MITMed, it's game over. `insecure-keyfetch` is provided
-/// ONLY for integration testing, where it's not practical to issue valid certs.
+/// Only an explicit loopback HTTP control URL may bootstrap without TLS.
+/// HTTPS is never retried over a cleartext connection.
 #[tracing::instrument(skip_all, fields(%control_url), ret, err, level = "trace")]
 pub async fn fetch_control_key(control_url: &Url) -> Result<MachinePublicKey, ConnectionError> {
     fetch_control_key_with_underlay(&slice_underlay::Underlay::default(), control_url).await
@@ -259,7 +291,9 @@ pub async fn fetch_control_key_with_underlay(
     let mut key_url = control_url.join("/key")?;
 
     #[cfg(not(feature = "insecure-keyfetch"))]
-    key_url.set_scheme("https").unwrap();
+    if !local_http(control_url) {
+        key_url.set_scheme("https").unwrap();
+    }
 
     if key_url.scheme() == "http" {
         tracing::warn!("fetching control key over insecure http");
@@ -437,5 +471,58 @@ mod tests {
         let mut out = Vec::new();
         conn.read_to_end(&mut out).await.unwrap();
         assert_eq!(out, payload);
+    }
+
+    #[cfg(not(feature = "insecure-keyfetch"))]
+    #[test]
+    fn only_explicit_http_loopback_is_local() {
+        for host in ["localhost", "127.0.0.1", "[::1]"] {
+            assert!(local_http(
+                &Url::parse(&format!("http://{host}:8040")).unwrap()
+            ));
+            assert!(!local_http(
+                &Url::parse(&format!("https://{host}:8040")).unwrap()
+            ));
+        }
+        for host in [
+            "localhost.example",
+            "127.0.0.1.example",
+            "192.0.2.10",
+            "[2001:db8::1]",
+        ] {
+            assert!(!local_http(&Url::parse(&format!("http://{host}")).unwrap()));
+        }
+    }
+
+    #[tokio::test]
+    async fn loopback_key_fetch_preserves_scheme() {
+        use tokio::net::TcpListener;
+        use tokio::time::{Duration, timeout};
+        for scheme in ["http", "https"] {
+            let server = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let url = Url::parse(&format!("{scheme}://{}/", server.local_addr().unwrap())).unwrap();
+            let peek = async {
+                let (mut stream, _) = server.accept().await.unwrap();
+                let mut prefix = [0; 8];
+                stream.read_exact(&mut prefix).await.unwrap();
+                prefix
+            };
+            let (result, prefix) = timeout(Duration::from_secs(5), async {
+                tokio::join!(fetch_control_key(&url), peek)
+            })
+            .await
+            .unwrap();
+            assert!(result.is_err());
+            if scheme == "http" {
+                assert_eq!(&prefix[..4], b"GET ");
+            } else {
+                assert_eq!(prefix[0], 0x16);
+                assert!(
+                    timeout(Duration::from_millis(50), server.accept())
+                        .await
+                        .is_err()
+                );
+            }
+        }
     }
 }
